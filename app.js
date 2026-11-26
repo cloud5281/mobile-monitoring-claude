@@ -87,6 +87,247 @@ const Config = (() => {
     };
 })();
 
+// ============================================================
+// 地圖截圖：左邊是目前的地圖畫面（底圖 + 濃度點位；不含小人與圖釘），右邊只放「濃度閾值」與「歷史濃度趨勢圖」，輸出 PNG。
+// 不使用 html2canvas：Leaflet 的圖磚與畫布都靠 CSS 位移擺放，這裡直接依畫面上的實際座標，
+// 把圖磚、點位畫布畫到新的 canvas，不受平移/縮放動畫影響。
+// ============================================================
+const SHOT_PANEL_W = 340;     // 右側面板寬度（CSS px）
+const SHOT_PAD = 16;
+const SHOT_MAX_SCALE = 2;     // 高解析螢幕最多放大 2 倍，避免圖片過大
+const SHOT_FONT = '"Microsoft JhengHei", "PingFang TC", "Noto Sans CJK TC", sans-serif';
+
+class MapScreenshot {
+    // 以 CORS 方式載入圖磚：不改動畫面上正在顯示的圖磚，失敗（對方不允許）回傳 null
+    static loadCorsImage(src, timeoutMs = 10000) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            img.crossOrigin = 'anonymous';
+            const timer = setTimeout(() => resolve(null), timeoutMs);
+            img.onload = () => { clearTimeout(timer); resolve(img); };
+            img.onerror = () => { clearTimeout(timer); resolve(null); };
+            img.src = src;
+        });
+    }
+
+    // 趨勢圖快照。面板收合時 Chart.js 的畫布可能是 0 大小，所以暫時展開、重繪、複製後立刻還原（同一個 tick，畫面不會閃）
+    static snapshotChart(chart, mainPanel) {
+        if (!chart || !chart.canvas) return null;
+        let reopened = false;
+        try {
+            if (mainPanel && mainPanel.classList.contains('collapsed')) {
+                mainPanel.classList.remove('collapsed');
+                reopened = true;
+                chart.resize();
+            }
+            const src = chart.canvas;
+            if (!src.width || !src.height) return null;
+            const snap = document.createElement('canvas');
+            snap.width = src.width;
+            snap.height = src.height;
+            snap.getContext('2d').drawImage(src, 0, 0);
+            return snap;
+        } catch (err) {
+            console.warn('趨勢圖快照失敗:', err);
+            return null;
+        } finally {
+            if (reopened) mainPanel.classList.add('collapsed');
+        }
+    }
+
+    static fmt(v) {
+        const n = Number(v);
+        return isFinite(n) ? String(parseFloat(n.toFixed(4))) : '-';
+    }
+
+    static async capture(opts) {
+        const { map, thresholds, unit, colors, chart, chartTitle, maxText, mainPanel } = opts;
+        const mapEl = map.getContainer();
+        const mapRect = mapEl.getBoundingClientRect();
+        const W = Math.max(1, Math.round(mapRect.width));
+        const H = Math.max(1, Math.round(mapRect.height));
+        const scale = Math.min(window.devicePixelRatio || 1, SHOT_MAX_SCALE);
+
+        // 1) 趨勢圖快照（同步完成）
+        const chartSnap = this.snapshotChart(chart, mainPanel);
+
+        // 2) 收集畫面上的圖磚（含實際位置），以 CORS 方式載入
+        const tiles = Array.from(mapEl.querySelectorAll('.leaflet-tile-pane img.leaflet-tile'))
+            .filter(img => img.classList.contains('leaflet-tile-loaded') && img.naturalWidth > 0)
+            .map(img => {
+                const r = img.getBoundingClientRect();
+                const op = parseFloat(getComputedStyle(img).opacity);
+                return {
+                    src: img.currentSrc || img.src,
+                    x: r.left - mapRect.left, y: r.top - mapRect.top, w: r.width, h: r.height,
+                    z: parseInt(img.parentElement && img.parentElement.style.zIndex, 10) || 0,
+                    alpha: isNaN(op) ? 1 : op
+                };
+            })
+            .filter(t => t.x < W && t.y < H && t.x + t.w > 0 && t.y + t.h > 0)
+            .sort((a, b) => a.z - b.z);
+        const cache = new Map();
+        const loadOnce = (src) => {
+            if (!cache.has(src)) cache.set(src, this.loadCorsImage(src));
+            return cache.get(src);
+        };
+        const tileImgs = await Promise.all(tiles.map(t => loadOnce(t.src)));
+
+        // 3) 版面：右側面板內容高度 → 決定輸出高度
+        const innerW = SHOT_PANEL_W - SHOT_PAD * 2;
+        const legendH = 22 + 10 + 4 * 30 + 8 + 13;                 // 閾值區（含分隔線）
+        let chartH = 60;
+        if (chartSnap) chartH = Math.min(260, Math.max(80, Math.round(innerW * chartSnap.height / chartSnap.width)));
+        const trendH = 22 + (maxText ? 20 : 0) + 6 + chartH;       // 趨勢圖區
+        const contentH = SHOT_PAD + legendH + trendH + SHOT_PAD;
+        const outH = Math.max(H, Math.ceil(contentH));
+        const outW = W + SHOT_PANEL_W;
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(outW * scale);
+        canvas.height = Math.round(outH * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.scale(scale, scale);
+
+        // ---- 左：地圖 ----
+        ctx.fillStyle = '#ececec';
+        ctx.fillRect(0, 0, W, outH);
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, W, H);
+        ctx.clip();
+        ctx.fillStyle = '#dddddd';
+        ctx.fillRect(0, 0, W, H);
+
+        let failedTiles = 0;
+        tiles.forEach((t, i) => {
+            const img = tileImgs[i];
+            if (!img) { failedTiles++; return; }
+            const x0 = Math.floor(t.x), y0 = Math.floor(t.y);
+            ctx.globalAlpha = t.alpha;
+            ctx.drawImage(img, x0, y0, Math.ceil(t.x + t.w) - x0, Math.ceil(t.y + t.h) - y0);
+        });
+        ctx.globalAlpha = 1;
+
+        // 濃度點位（preferCanvas: 點位畫在疊加畫布上）
+        mapEl.querySelectorAll('.leaflet-overlay-pane canvas').forEach(c => {
+            if (!c.width || !c.height) return;
+            const cs = getComputedStyle(c);
+            if (cs.display === 'none' || cs.visibility === 'hidden') return;
+            const r = c.getBoundingClientRect();
+            ctx.drawImage(c, r.left - mapRect.left, r.top - mapRect.top, r.width, r.height);
+        });
+
+        // 小人（目前位置）與 📌 註記圖釘刻意不畫進截圖
+        // 圖資來源（底圖授權要求需標示，字級很小放在右下角）
+        const attrEl = mapEl.querySelector('.leaflet-control-attribution');
+        if (attrEl) {
+            let text = (attrEl.textContent || '').split('|').map(s => s.trim()).filter(s => s && s !== 'Leaflet').join(' | ');
+            if (text) {
+                let size = 11;
+                ctx.font = `${size}px ${SHOT_FONT}`;
+                while (ctx.measureText(text).width > W - 20 && size > 8) {
+                    size--;
+                    ctx.font = `${size}px ${SHOT_FONT}`;
+                }
+                while (ctx.measureText(text).width > W - 20 && text.length > 4) text = text.slice(0, -2);
+                const tw = ctx.measureText(text).width;
+                ctx.fillStyle = 'rgba(255,255,255,0.75)';
+                ctx.fillRect(W - tw - 12, H - size - 10, tw + 12, size + 10);
+                ctx.fillStyle = '#333333';
+                ctx.textAlign = 'right';
+                ctx.textBaseline = 'alphabetic';
+                ctx.fillText(text, W - 6, H - 6);
+            }
+        }
+        ctx.restore();
+
+        // ---- 右：閾值 + 趨勢圖 ----
+        const x0 = W;
+        const x = x0 + SHOT_PAD;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(x0, 0, SHOT_PANEL_W, outH);
+        ctx.fillStyle = '#d0d4d9';
+        ctx.fillRect(x0, 0, 1, outH);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+
+        let y = SHOT_PAD;
+        ctx.fillStyle = '#222222';
+        ctx.font = `bold 15px ${SHOT_FONT}`;
+        ctx.fillText(`濃度閾值${unit ? ` (${unit})` : ''}`, x, y + 11);
+        y += 22 + 10;
+
+        const f = (v) => this.fmt(v);
+        const rows = [
+            { color: colors.GREEN,  label: '綠', dark: false, text: `< ${f(thresholds.a)}` },
+            { color: colors.YELLOW, label: '黃', dark: true,  text: `${f(thresholds.a)} ~ ${f(thresholds.b)}` },
+            { color: colors.ORANGE, label: '橙', dark: false, text: `${f(thresholds.b)} ~ ${f(thresholds.c)}` },
+            { color: colors.RED,    label: '紅', dark: false, text: `\u2265 ${f(thresholds.c)}` }
+        ];
+        rows.forEach(r => {
+            ctx.fillStyle = r.color;
+            ctx.beginPath();
+            ctx.arc(x + 12, y + 13, 12, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = r.dark ? '#333333' : '#ffffff';
+            ctx.font = `bold 13px ${SHOT_FONT}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(r.label, x + 12, y + 13);
+            ctx.textAlign = 'left';
+            ctx.fillStyle = '#333333';
+            ctx.font = `15px ${SHOT_FONT}`;
+            ctx.fillText(r.text, x + 34, y + 13);
+            y += 30;
+        });
+        y += 8;
+        ctx.fillStyle = '#e3e6e9';
+        ctx.fillRect(x, y, innerW, 1);
+        y += 13;
+
+        ctx.fillStyle = '#222222';
+        ctx.font = `bold 15px ${SHOT_FONT}`;
+        ctx.fillText(chartTitle || '歷史濃度趨勢', x, y + 11);
+        y += 22;
+        if (maxText) {
+            ctx.fillStyle = '#333333';
+            ctx.font = `bold 12px ${SHOT_FONT}`;
+            ctx.fillText(maxText, x, y + 8);
+            y += 20;
+        }
+        y += 6;
+        if (chartSnap) {
+            ctx.drawImage(chartSnap, x, y, innerW, chartH);
+        } else {
+            ctx.fillStyle = '#999999';
+            ctx.font = `13px ${SHOT_FONT}`;
+            ctx.fillText('（目前沒有趨勢圖資料）', x, y + 20);
+        }
+
+        return { canvas, failedTiles, totalTiles: tiles.length };
+    }
+
+    static download(canvas, projectName) {
+        return new Promise((resolve, reject) => {
+            canvas.toBlob((blob) => {
+                if (!blob) { reject(new Error('無法產生圖片')); return; }
+                const d = new Date();
+                const p = (n) => String(n).padStart(2, '0');
+                const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+                const safe = String(projectName || 'map').replace(/[\\/:*?"<>|]/g, '_');
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${safe}_地圖截圖_${stamp}.png`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 10000);
+                resolve();
+            }, 'image/png');
+        });
+    }
+}
 class MapManager {
     constructor(initLat = 25.0330, initLon = 121.5654) {
         const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -125,6 +366,10 @@ class MapManager {
         };
 
         L.control.layers(baseMaps, overlayMaps, { position: 'bottomleft' }).addTo(this.map);
+
+        this.onScreenshotClick = null;   // 由 UIManager 設定（按下截圖按鈕時呼叫）
+        this.screenshotBtn = null;
+        this.addScreenshotControl();
         
         this.map.on('overlayadd overlayremove', (e) => {
             if (e.name === "顯示註記點位 (圖釘)") {
@@ -182,6 +427,8 @@ class MapManager {
                 const t = ev.target.closest && ev.target.closest('[data-ev-action]');
                 if (!t) return;
                 const action = t.dataset.evAction;
+                // 編輯／刪除註記只有管理員(role=admin)可以；不是管理員時一律不處理（只保留看照片）
+                if ((action === 'edit' || action === 'delete') && Config.userRole !== 'admin') return;
                 if (action === 'lightbox') {
                     document.dispatchEvent(new CustomEvent('open-lightbox', { detail: t.getAttribute('src') }));
                 } else if (action === 'edit') {
@@ -317,6 +564,30 @@ class MapManager {
         }
     }
 
+    // 地圖工具列：縮放按鈕下方的「截圖」按鈕（點擊後的動作由 UIManager 負責）
+    addScreenshotControl() {
+        const self = this;
+        const ScreenshotControl = L.Control.extend({
+            options: { position: 'topleft' },
+            onAdd: function () {
+                const bar = L.DomUtil.create('div', 'leaflet-bar leaflet-control leaflet-control-screenshot');
+                const a = L.DomUtil.create('a', '', bar);
+                a.href = '#';
+                a.title = '截圖（地圖 + 閾值 + 趨勢圖），存成 PNG';
+                a.setAttribute('role', 'button');
+                a.setAttribute('aria-label', '截圖');
+                a.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" style="vertical-align: middle;"><circle cx="12" cy="12" r="3.2"/><path d="M9 2L7.17 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2h-3.17L15 2H9zm3 15c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5z"/></svg>';
+                L.DomEvent.disableClickPropagation(bar);
+                L.DomEvent.on(a, 'click', function (e) {
+                    L.DomEvent.preventDefault(e);
+                    if (self.onScreenshotClick) self.onScreenshotClick();
+                });
+                self.screenshotBtn = a;
+                return bar;
+            }
+        });
+        new ScreenshotControl().addTo(this.map);
+    }
     _formatConc(data) {
         const unit = escapeHtml(data.conc_unit || Config.concUnit || "");
         const ok = (data.conc != null && data.conc >= 0 && data.status !== 'Conc Lost' && data.status !== 'All Lost');
@@ -342,35 +613,37 @@ class MapManager {
         `;
 
         const ev = this.eventsByTime[data.timestamp];
+        const isAdmin = Config.userRole === 'admin';
 
-        html += `<div style="border-top: 1px solid rgba(255,255,255,0.3); margin-top: 8px; padding-top: 8px;">`;
-
+        // 下半部（註記、照片、按鈕）：有內容才顯示，分隔線也一起；沒有內容就不要留下一條孤單的線
+        let extra = '';
         if (ev) {
-            if (ev.note) html += `<div style="margin-bottom:8px; white-space:pre-wrap; font-size:13px; color:#ddd;">${escapeHtml(ev.note)}</div>`;
+            if (ev.note && String(ev.note).trim()) extra += `<div style="margin-bottom:8px; white-space:pre-wrap; font-size:13px; color:#ddd;">${escapeHtml(ev.note)}</div>`;
 
             const images = (ev.images || (ev.image ? [ev.image] : []))
                 .filter(s => typeof s === 'string' && s.startsWith('data:image/'));
             if (images.length > 0) {
-                html += `<div style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:8px;">`;
+                extra += `<div style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:8px;">`;
                 images.forEach(src => {
-                    html += `<img src="${escapeHtml(src)}" data-ev-action="lightbox" style="width: 80px; height: 80px; object-fit: cover; border-radius: 4px; cursor: pointer; border: 1px solid rgba(255,255,255,0.2);">`;
+                    extra += `<img src="${escapeHtml(src)}" data-ev-action="lightbox" style="width: 80px; height: 80px; object-fit: cover; border-radius: 4px; cursor: pointer; border: 1px solid rgba(255,255,255,0.2);">`;
                 });
-                html += `</div>`;
+                extra += `</div>`;
             }
 
-            if (Config.userRole === 'admin') {
-                html += `<div style="display: flex; gap: 6px;">`;
-                html += `<button data-ev-action="edit" data-ts="${ts}" style="flex: 2; padding:6px; font-size:13px; background:#4a4a4a; color:#fff; border:none; border-radius:4px; cursor:pointer;">編輯</button>`;
-                html += `<button data-ev-action="delete" data-ts="${ts}" style="flex: 1; padding:6px; font-size:13px; background:#dc3545; color:#fff; border:none; border-radius:4px; cursor:pointer;">刪除</button>`;
-                html += `</div>`;
+            if (isAdmin) {
+                extra += `<div style="display: flex; gap: 6px;">`;
+                extra += `<button data-ev-action="edit" data-ts="${ts}" style="flex: 2; padding:6px; font-size:13px; background:#4a4a4a; color:#fff; border:none; border-radius:4px; cursor:pointer;">編輯</button>`;
+                extra += `<button data-ev-action="delete" data-ts="${ts}" style="flex: 1; padding:6px; font-size:13px; background:#dc3545; color:#fff; border:none; border-radius:4px; cursor:pointer;">刪除</button>`;
+                extra += `</div>`;
             }
-        } else {
-            if (Config.userRole === 'admin') {
-                html += `<button data-ev-action="edit" data-ts="${ts}" style="width:100%; padding:6px; font-size:13px; background:#28a745; color:#fff; border:none; border-radius:4px; cursor:pointer;">新增註記</button>`;
-            }
+        } else if (isAdmin) {
+            extra += `<button data-ev-action="edit" data-ts="${ts}" style="width:100%; padding:6px; font-size:13px; background:#28a745; color:#fff; border:none; border-radius:4px; cursor:pointer;">新增註記</button>`;
         }
 
-        html += `</div></div>`;
+        if (extra) {
+            html += `<div style="border-top: 1px solid rgba(255,255,255,0.3); margin-top: 8px; padding-top: 8px;">${extra}</div>`;
+        }
+        html += `</div>`;
         return html;
     }
 
@@ -565,6 +838,7 @@ class MapManager {
 class UIManager {
     constructor(mapManager, db) {
         this.mapManager = mapManager;
+        this.mapManager.onScreenshotClick = () => this.takeScreenshot();
         this.db = db;
         this.thresholds = { a: 200, b: 500, c: 800 };
         this.configSynced = false;       // 是否已收到後端設定（要先知道目前是哪種儀器）
@@ -745,6 +1019,7 @@ class UIManager {
         noteSpan.style.fontSize = "11px";
         noteSpan.style.color = "#999";
         noteSpan.style.fontWeight = "normal";
+        if (window.innerWidth > 768) noteSpan.title = '點選圖上的點：跳到地圖位置\n拖曳：框選縮放　滾輪：縮放\nShift + 拖曳（或滑鼠中鍵、Ctrl + 拖曳）：平移圖表';
         titleContainer.appendChild(noteSpan);
 
         headerDiv.appendChild(titleContainer);
@@ -900,16 +1175,21 @@ class UIManager {
         const lastRecord = this.sortedHistoryData[this.sortedHistoryData.length - 1];
 
         if (this.els.playbackLabel) {
-            const parseTime = (t) => new Date(t.replace(/-/g, '/')).getTime();
+            // YYYY-MM-DD HH:MM:SS（也容許 ISO 的 T、Excel 無秒數）轉成毫秒；無法解析時回傳 NaN
+            const parseTime = (t) => new Date(String(t).trim().replace('T', ' ').replace(/-/g, '/')).getTime();
             const currentMs = parseTime(record.timestamp);
             const endMs = parseTime(lastRecord.timestamp);
-            const diffSec = Math.max(0, Math.floor((endMs - currentMs) / 1000));
-
-            const mm = Math.floor(diffSec / 60).toString().padStart(2, '0');
-            const ss = (diffSec % 60).toString().padStart(2, '0');
-            this.els.playbackLabel.innerText = `-${mm}:${ss}`;
+            if (isNaN(currentMs) || isNaN(endMs)) {
+                // 時間格式無法解析（例如上傳的 CSV 時間欄位異常）：倒數顯示 --:--，
+                // 地圖、風速、圖表照常更新，不要因為這一格而中斷整個回放畫面
+                this.els.playbackLabel.innerText = '--:--';
+            } else {
+                const diffSec = Math.max(0, Math.floor((endMs - currentMs) / 1000));
+                const mm = Math.floor(diffSec / 60).toString().padStart(2, '0');
+                const ss = (diffSec % 60).toString().padStart(2, '0');
+                this.els.playbackLabel.innerText = `-${mm}:${ss}`;
+            }
         }
-
         this.mapManager.updateVisibleHistory(record.timestamp);
         
         if (record.lat && record.lon) {
@@ -1012,6 +1292,7 @@ class UIManager {
                     }
                 },
                 onClick: (e, elements) => {
+                    if (this.suppressChartClick || (e.native && e.native.shiftKey && !isMobile)) return;
                     if (elements.length > 0) {
                         const index = elements[0].index;
                         const record = this.sortedHistoryData[index];
@@ -1021,33 +1302,68 @@ class UIManager {
             }
         });
 
+        // ===== 平移圖表 =====
+        // 方式一：滑鼠中鍵拖曳（原本就有）
+        // 方式二：Shift + 左鍵拖曳（新增；筆電觸控板沒有中鍵）
+        // 另外，縮放外掛本身已內建「Ctrl + 左鍵」拖曳平移；單純左鍵拖曳仍是框選縮放。
+        this.panButton = null;
+        this.panMoved = false;
+        this.suppressChartClick = false;
+
+        const startPan = (e) => {
+            this.isPanning = true;
+            this.panButton = e.button;
+            this.panMoved = false;
+            this.lastPanX = e.clientX;
+            this.chartCanvas.style.cursor = 'grabbing';
+        };
+
         this.chartCanvas.addEventListener('mousedown', (e) => {
-            if (e.button === 1) { 
-                e.preventDefault(); 
-                this.isPanning = true;
-                this.lastPanX = e.clientX;
-                this.chartCanvas.style.cursor = 'grabbing'; 
+            if (e.button === 1) {
+                e.preventDefault();
+                startPan(e);
             }
         });
+
+        // Shift + 左鍵：在外層以 capture 階段先攔截，避免外掛同時啟動「框選縮放」。
+        // 窄螢幕/手機模式外掛本身就能直接拖曳平移（不需要輔助鍵），這裡不重複處理；
+        // 同時按著 Ctrl 時交給外掛內建的平移處理。
+        const shiftPanHost = this.chartCanvas.parentElement || this.chartCanvas;
+        const onShiftLeftDown = (e) => {
+            if (isMobile || e.button !== 0 || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) return;
+            e.stopPropagation();
+            if (e.type === 'mousedown') {
+                e.preventDefault();      // 避免 Shift + 拖曳選取到文字
+                startPan(e);
+            }
+        };
+        shiftPanHost.addEventListener('pointerdown', onShiftLeftDown, true);
+        shiftPanHost.addEventListener('mousedown', onShiftLeftDown, true);
 
         this.chartCanvas.addEventListener('mousemove', (e) => {
             if (this.isPanning && this.chart) {
                 const deltaX = e.clientX - this.lastPanX;
-                this.chart.pan({x: deltaX}, undefined, 'default'); 
+                if (deltaX !== 0) this.panMoved = true;
+                this.chart.pan({x: deltaX}, undefined, 'default');
                 this.lastPanX = e.clientX;
             }
         });
 
         const stopPanning = (e) => {
-            if (this.isPanning && e.button === 1) {
+            if (this.isPanning && e.button === this.panButton) {
                 this.isPanning = false;
+                this.panButton = null;
                 this.chartCanvas.style.cursor = 'default';
+                if (this.panMoved) {
+                    // 拖曳結束時瀏覽器仍會送出 click，避免被當成「點選跳轉」
+                    this.suppressChartClick = true;
+                    setTimeout(() => { this.suppressChartClick = false; }, 0);
+                }
             }
         };
 
         window.addEventListener('mouseup', stopPanning);
     }
-
     updateChart(historyData) {
         if (this.isPlaying) return;
 
@@ -1383,7 +1699,10 @@ class UIManager {
         });
     }
 
+    // 註記（新增、編輯、刪除）只有管理員（role=admin）可以操作；其他人只能檢視
+    canEditEvents() { return Config.userRole === 'admin'; }
     openModalForEdit(id, data) {
+        if (!this.canEditEvents()) return;
         this.currentEditEventId = id;
         this.els.eventNote.value = data.note || '';
         
@@ -1398,6 +1717,7 @@ class UIManager {
     }
 
     openModalForNew(timeLabel) {
+        if (!this.canEditEvents()) return;
         this.currentEditEventId = null;
         this.els.eventNote.value = '';
         this.els.eventPhoto.value = '';
@@ -1584,6 +1904,7 @@ class UIManager {
         }
 
         document.addEventListener('edit-event-cmd', (e) => {
+            if (!this.canEditEvents()) return;
             const timestamp = e.detail;
             const historyRecord = this.sortedHistoryData.find(d => d.timestamp === timestamp);
             
@@ -1606,6 +1927,7 @@ class UIManager {
         });
 
         document.addEventListener('delete-event-cmd', (e) => {
+            if (!this.canEditEvents()) return;
             const timestamp = e.detail;
             const existingEvent = this.eventsByTime[timestamp];
             if (existingEvent && existingEvent.id) {
@@ -1702,6 +2024,10 @@ class UIManager {
     }
 
     saveEventMarker() {
+        if (!this.canEditEvents()) {
+            this.els.eventModal.classList.add('hidden');
+            return;
+        }
         const note = this.els.eventNote.value.trim();
         if (!note && this.eventImagesBase64.length === 0) {
             alert('請輸入描述或至少上傳一張照片');
@@ -1882,6 +2208,36 @@ class UIManager {
         }
     }
 
+    // 截圖：地圖 + 右側閾值與趨勢圖，存成 PNG 到下載資料夾
+    async takeScreenshot() {
+        const btn = this.mapManager.screenshotBtn;
+        if (!btn || btn.classList.contains('leaflet-disabled')) return;   // 截圖進行中不重複觸發
+        const originalTitle = btn.title;
+        btn.classList.add('leaflet-disabled');
+        btn.title = '截圖中...';
+        try {
+            const result = await MapScreenshot.capture({
+                map: this.mapManager.map,
+                thresholds: this.thresholds,
+                unit: Config.concUnit,
+                colors: Config.COLORS,
+                chart: this.chart,
+                chartTitle: this.chartTitleTextEl ? this.chartTitleTextEl.innerText : '歷史濃度趨勢',
+                maxText: (this.els.concMax && this.els.concMax.style.display !== 'none') ? this.els.concMax.innerText : '',
+                mainPanel: this.els.mainPanel
+            });
+            await MapScreenshot.download(result.canvas, Config.dbRootPath);
+            if (result.failedTiles > 0) {
+                alert(`截圖已儲存，但有 ${result.failedTiles} 張底圖圖磚無法擷取（圖資來源未允許或網路逾時），該處會顯示為灰色。`);
+            }
+        } catch (err) {
+            console.error('截圖失敗:', err);
+            alert('截圖失敗：' + (err && err.message ? err.message : err));
+        } finally {
+            btn.classList.remove('leaflet-disabled');
+            btn.title = originalTitle;
+        }
+    }
     triggerUploadProcess() { const input = document.createElement('input'); input.type = 'file'; input.accept = '.csv'; input.style.display = 'none'; input.onchange = (e) => { const file = e.target.files[0]; if (file) this.parseAndUploadCSV(file); }; document.body.appendChild(input); input.click(); document.body.removeChild(input); }
     parseAndUploadCSV(file) { 
         const btn = this.els.btnUpload; 
@@ -1939,6 +2295,8 @@ class UIManager {
                 
                 const uploadData = {}; 
                 const uploadEvents = {}; 
+                const canWriteNotes = Config.userRole === 'admin';   // 註記與照片只有管理員(role=admin)可以寫入
+                let skippedNoteRows = 0;
                 let count = 0; 
                 let lastRecord = null; 
 
@@ -1998,6 +2356,12 @@ class UIManager {
                         count++; 
                     } 
                     
+                    // 非管理員上傳時只上傳數據；CSV 內的註記與照片一律忽略
+                    if (!canWriteNotes && (note !== "" || (imagesStr !== "" && imagesStr !== "[]"))) {
+                        skippedNoteRows++;
+                        note = "";
+                        imagesStr = "";
+                    }
                     if (imagesStr === "[]") imagesStr = "";
                     
                     // 還原註記與圖片
@@ -2019,7 +2383,10 @@ class UIManager {
                 } 
                 if (count === 0) throw new Error("無有效數據"); 
 
-                if (!confirm(`即將上傳至專案「${projectName}」。若該專案已有資料，將會被覆蓋。\n確定要繼續嗎？`)) {
+                const noteNotice = (!canWriteNotes && skippedNoteRows > 0)
+                    ? `\n\n（您不是管理員：CSV 內 ${skippedNoteRows} 筆註記/照片不會上傳，雲端既有的註記也不會被更動。）`
+                    : '';
+                if (!confirm(`即將上傳至專案「${projectName}」。若該專案已有資料，將會被覆蓋。\n確定要繼續嗎？` + noteNotice)) {
                     btn.disabled = false;
                     btn.innerText = originalText;
                     return;
@@ -2027,10 +2394,13 @@ class UIManager {
                 const updates = {}; 
                 updates[`${projectName}/history`] = uploadData; 
                 
-                if (Object.keys(uploadEvents).length > 0) {
-                    updates[`${projectName}/events`] = uploadEvents;
-                } else {
-                    updates[`${projectName}/events`] = null; 
+                // 註記只有管理員可以寫入或清除；非管理員上傳時完全不碰雲端的註記
+                if (canWriteNotes) {
+                    if (Object.keys(uploadEvents).length > 0) {
+                        updates[`${projectName}/events`] = uploadEvents;
+                    } else {
+                        updates[`${projectName}/events`] = null; 
+                    }
                 }
                 
                 if (lastRecord) updates[`${projectName}/latest`] = lastRecord; 
