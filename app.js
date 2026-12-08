@@ -129,7 +129,7 @@ const Config = (() => {
         ZOOM_LEVEL: 17, 
         COLORS: { GREEN: '#28a745', YELLOW: '#ffe600', ORANGE: '#fd7e14', RED: '#dd0000' },
         // 新專案（雲端還沒有閾值）時使用的預設值：依儀器而定
-        DEFAULT_THRESHOLDS: { PID: { a: 200, b: 500, c: 800 }, TSI: { a: 0.5, b: 1, c: 1.5 } }
+        DEFAULT_THRESHOLDS: { PID: { a: 100, b: 500, c: 1000 }, TSI: { a: 0.5, b: 1, c: 1.5 } }
     };
 })();
 
@@ -896,7 +896,7 @@ class UIManager {
         this.mapManager = mapManager;
         this.mapManager.onScreenshotClick = () => this.takeScreenshot();
         this.db = db;
-        this.thresholds = { a: 200, b: 500, c: 800 };
+        this.thresholds = { ...Config.DEFAULT_THRESHOLDS.PID };
         this.configLoaded = false;
         this.configInstrument = null;
         this.historyUnitReady = false;

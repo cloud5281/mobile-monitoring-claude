@@ -81,7 +81,7 @@ class Config:
         camera = data.get("camera", {})
         self.CAMERA_ENABLED = bool(camera.get("enabled", False))
         self.CAMERA_INDEX = _get(camera, "index", "camera.index", default=1, cast=int)
-        self.CAMERA_THRESHOLD = _get(camera, "threshold", "camera.threshold", default=800.0, cast=float)
+        self.CAMERA_THRESHOLD = _get(camera, "threshold", "camera.threshold", default=(1000.0 if self.CONC_INSTRUMENT == "PID" else 800.0), cast=float)
 
         # --- Settings 分類 ---
         stg = data.get("settings", {})

@@ -29,10 +29,7 @@ class BackupManager:
             return
         now = time.monotonic()
         if force or now - self._last_fsync >= self.FSYNC_INTERVAL:
-            try:
-                os.fsync(self.file.fileno())
-            except OSError as e:
-                logger.warning(f"⚠️ 備份檔 fsync 失敗: {e}")
+            os.fsync(self.file.fileno())
             self._last_fsync = now
 
     def start(self):
@@ -55,23 +52,38 @@ class BackupManager:
             return False
 
     def write(self, data):
-        if self.file and self.writer and data:
-            try:
-                self.writer.writerow(data)
-                self.file.flush()
-                self._sync()
-            except Exception as e:
-                logger.error(f"⚠️ 寫入備份失敗: {e}")
+        """成功回傳 True；失敗回傳 False，交由 Process 重啟備份。"""
+        if self.file is None or self.writer is None or not data:
+            return False
+        try:
+            self.writer.writerow(data)
+            self.file.flush()
+            self._sync()
+            return True
+        except Exception as e:
+            logger.error(f"⚠️ 寫入備份失敗: {e}")
+            self.stop()
+            return False
 
     def stop(self):
-        if self.file:
+        """即使 flush/fsync 失敗，也嘗試關閉檔案並清空狀態。"""
+        ok = True
+        if self.file is not None:
+            f = self.file
             try:
-                self.file.flush()
+                f.flush()
                 self._sync(force=True)
-                self.file.close()
-                logger.info("💾 備份檔案已存檔關閉。")
             except Exception as e:
-                logger.error(f"❌ 關閉備份檔案錯誤: {e}")
+                logger.error(f"❌ 備份檔落盤失敗: {e}")
+                ok = False
             finally:
+                try:
+                    f.close()
+                except Exception as e:
+                    logger.error(f"❌ 關閉備份檔案錯誤: {e}")
+                    ok = False
                 self.file = None
                 self.writer = None
+            if ok:
+                logger.info("💾 備份檔案已存檔關閉。")
+        return ok

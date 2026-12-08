@@ -172,7 +172,7 @@ class SystemController:
                 pass
 
     def _load_camera_threshold(self, cfg):
-        default = 800.0 if cfg.CONC_INSTRUMENT == 'PID' else 1.5
+        default = 1000.0 if cfg.CONC_INSTRUMENT == 'PID' else 1.5
         root = db.reference(f'{cfg.PROJECT_NAME}/settings', url=cfg.DB_URL)
         settings = root.get() or {}
         own = (settings.get('thresholds_by_instrument') or {}).get(cfg.CONC_INSTRUMENT)
