@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js";
-import { getDatabase, ref, onValue, onChildAdded, onChildChanged, onChildRemoved, set, get, update, push, remove } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
+import { getDatabase, ref, onValue, onChildAdded, onChildChanged, onChildRemoved, set, get, update, push, remove, runTransaction } from "https://www.gstatic.com/firebasejs/10.7.1/firebase-database.js";
 import { Chart, registerables } from 'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/+esm';
 import zoomPlugin from 'https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/+esm';
 
@@ -23,6 +23,52 @@ function isSwitching() {
 }
 function isValidProjectName(name) {
     return !!name && !/[.#$\[\]\/\\]/.test(name);
+}
+
+// P0-06: concentrations in ppb and mg/m³ are not interchangeable.
+const UNIT_BY_INSTRUMENT = { PID: 'ppb', TSI: 'mg/m³' };
+function normalizeMeasurementUnit(unit) {
+    if (typeof unit !== 'string') return null;
+    const v = unit.trim().toLowerCase();
+    if (v === 'ppb') return 'ppb';
+    if (['mg/m³', 'mg/m3', 'mg/m^3'].includes(v)) return 'mg/m³';
+    return null;
+}
+function instrumentForUnit(unit) {
+    return unit === 'ppb' ? 'PID' : unit === 'mg/m³' ? 'TSI' : null;
+}
+function historyMeasurementUnit(history, locked = null) {
+    const units = new Set();
+    if (locked !== null && locked !== undefined) {
+        const unit = normalizeMeasurementUnit(locked);
+        if (!unit) throw new Error('專案濃度單位設定無效，請先確認原始資料。');
+        units.add(unit);
+    }
+    for (const row of Object.values(history || {})) {
+        if (!row || row.status === 'Unmatched' || row.conc == null) continue;
+        const unit = normalizeMeasurementUnit(row.conc_unit);
+        if (!unit) throw new Error('濃度單位缺漏或未知，請確認原始資料（PID: ppb；TSI: mg/m³）。');
+        units.add(unit);
+    }
+    if (units.size > 1) throw new Error('同一專案不可混用 PID (ppb) 與 TSI (mg/m³)；請先分開資料。');
+    return units.size ? [...units][0] : null;
+}
+async function checkProjectMeasurementUnit(db, project, wanted, claim = false) {
+    const unit = normalizeMeasurementUnit(wanted);
+    if (!unit) throw new Error('請選擇 PID (ppb) 或 TSI (mg/m³)。');
+    const lockRef = ref(db, `${project}/settings/measurement_unit`);
+    const [historySnap, lockSnap] = await Promise.all([
+        get(ref(db, `${project}/history`)), get(lockRef)
+    ]);
+    const existing = historyMeasurementUnit(historySnap.val(), lockSnap.val());
+    if (existing && existing !== unit) throw new Error(`專案「${project}」已有 ${existing} 資料，請使用其他專案名稱。`);
+    if (claim) {
+        const result = await runTransaction(lockRef, current =>
+            current == null || normalizeMeasurementUnit(current) === unit ? unit : undefined,
+            { applyLocally: false });
+        if (!result.committed) throw new Error('專案已鎖定其他濃度單位，請使用其他專案名稱。');
+    }
+    return unit;
 }
 
 const Config = (() => {
@@ -446,7 +492,7 @@ class MapManager {
     }
 
     renderEventPin(eventData, getHistoryRecordFn) {
-        if (!eventData.lat || !eventData.lon) return;
+        if (!Number.isFinite(eventData.lat) || !Number.isFinite(eventData.lon)) return;
 
         let pin = this.eventPins.get(eventData.timestamp);
         if (!pin) {
@@ -590,7 +636,7 @@ class MapManager {
     }
     _formatConc(data) {
         const unit = escapeHtml(data.conc_unit || Config.concUnit || "");
-        const ok = (data.conc != null && data.conc >= 0 && data.status !== 'Conc Lost' && data.status !== 'All Lost');
+        const ok = (Number.isFinite(data.conc) && data.status !== 'Conc Lost' && data.status !== 'All Lost');
         return ok ? `${escapeHtml(data.conc)} ${unit}` : `<span style="color:gray;">無訊號</span>`;
     }
 
@@ -620,7 +666,7 @@ class MapManager {
         if (ev) {
             if (ev.note && String(ev.note).trim()) extra += `<div style="margin-bottom:8px; white-space:pre-wrap; font-size:13px; color:#ddd;">${escapeHtml(ev.note)}</div>`;
 
-            const images = (ev.images || (ev.image ? [ev.image] : []))
+            const images = (Array.isArray(ev.images) ? ev.images : (typeof ev.image === "string" ? [ev.image] : []))
                 .filter(s => typeof s === 'string' && s.startsWith('data:image/'));
             if (images.length > 0) {
                 extra += `<div style="display:flex; flex-wrap:wrap; gap:4px; margin-bottom:8px;">`;
@@ -648,12 +694,20 @@ class MapManager {
     }
 
     requestSort() {
+        if (this.timeOrder) { this.sortPointsByTime(); return; }
         if (this.sortTimeout) return;
         // 防抖(Debounce)：如果短時間內加入大量點(例如載入歷史資料)，只會在最後執行一次排序，避免網頁卡頓
         this.sortTimeout = setTimeout(() => {
-            this.sortPointsByConcentration();
+            if (this.timeOrder) this.sortPointsByTime();
+            else this.sortPointsByConcentration();
             this.sortTimeout = null;
         }, 100);
+    }
+    sortPointsByTime() {
+        const layers = [];
+        this.historyLayer.eachLayer(layer => layers.push(layer));
+        layers.sort((a,b) => String(a.timestamp).localeCompare(String(b.timestamp)));
+        layers.forEach(layer => layer.bringToFront?.());
     }
     sortPointsByConcentration() {
         const layers = [];
@@ -666,9 +720,9 @@ class MapManager {
 
         // 2. 依照濃度排序：灰點(-1)放最下層，濃度數值越大放越上面
         layers.sort((a, b) => {
-            const valA = (a.concValue != null && a.concValue >= 0) ? a.concValue : -1;
-            const valB = (b.concValue != null && b.concValue >= 0) ? b.concValue : -1;
-            return valA - valB;
+            const valA = a.isConcValid ? a.concValue : -Infinity;
+            const valB = b.isConcValid ? b.concValue : -Infinity;
+            return valA === valB ? 0 : valA - valB;
         });
 
         // 3. 清空圖層再依序加回，避免逐一呼叫 bringToFront() 所引發的「萬次重繪崩潰」，Leaflet 只會重繪 1 次！
@@ -686,6 +740,7 @@ class MapManager {
     }
 
     addHistoryPoint(data, getColorFn) {
+        if (data.status === 'Unmatched') return; // CSV audit rows are never plotted
         if (data.status === 'GPS Lost' || data.status === 'All Lost' || data.status === 'V') {
             return;
         }
@@ -695,7 +750,7 @@ class MapManager {
             this.coordsArray.push(pos);
             this.pathLine.setLatLngs(this.coordsArray);
 
-            const isConcValid = data.conc !== undefined && data.conc !== null && data.conc >= 0 && data.status !== 'Conc Lost' && data.status !== 'All Lost';
+            const isConcValid = Number.isFinite(data.conc) && data.status !== 'Conc Lost' && data.status !== 'All Lost';
             
             let color = '#999999';
             if (isConcValid) {
@@ -754,6 +809,7 @@ class MapManager {
             }
         });
 
+        this.pathLine.setLatLngs(this.allMarkers.filter(layer => layer.timestamp <= cutoffTime).sort((a,b)=>String(a.timestamp).localeCompare(String(b.timestamp))).map(layer=>layer.getLatLng()));
         // 事件圖釘 (📌) 原本的邏輯已經是移除/新增，維持不變即可
         this.eventPins.forEach((pin, timestamp) => {
             if (timestamp <= cutoffTime) {
@@ -841,6 +897,11 @@ class UIManager {
         this.mapManager.onScreenshotClick = () => this.takeScreenshot();
         this.db = db;
         this.thresholds = { a: 200, b: 500, c: 800 };
+        this.configLoaded = false;
+        this.configInstrument = null;
+        this.historyUnitReady = false;
+        this.historyUnit = null;
+        this.historyUnitError = false;
         this.configSynced = false;       // 是否已收到後端設定（要先知道目前是哪種儀器）
         this.thrByInst = null;           // 雲端 settings/thresholds_by_instrument：每種儀器各存一份
         this.thrByInstLoaded = false;
@@ -848,6 +909,7 @@ class UIManager {
         this.thrActiveLoaded = false;
         this._lastPersistKey = null;     // 避免同一組值重複寫入雲端
         this.isRecording = false;
+        this.captureBlockedByLastStatus = true; // wait for initial status before enabling capture
         this.chart = null; 
         this.sortedHistoryData = []; 
         this.chartTitleTextEl = null; 
@@ -947,6 +1009,16 @@ class UIManager {
         this.eventImagesBase64 = []; 
 
         this.els.path.innerText = Config.dbRootPath;
+        // Independent, persistent warnings; keep the sensor status dot/text unchanged.
+        const makeWarning = () => {
+            const el = document.createElement('div');
+            el.setAttribute('role', 'status');
+            el.style.cssText = 'display:none;padding:8px 12px;background:#fff4d6;color:#8a5200;font-size:12px;line-height:1.5;max-width:325px;overflow-wrap:anywhere;border-bottom:1px solid #e8c78b;';
+            this.els.mainPanel.insertBefore(el, document.getElementById('panel-content'));
+            return el;
+        };
+        this.els.backupWarning = makeWarning();
+        this.els.unitWarning = makeWarning();
 
         const oldHint = document.querySelector('.threshold-section .section-header small');
         if (oldHint) oldHint.style.display = 'none';
@@ -1136,6 +1208,8 @@ class UIManager {
         if (!this.sortedHistoryData || this.sortedHistoryData.length === 0) return;
         
         this.isPlaying = true;
+        this.mapManager.timeOrder = true;
+        this.els.playbackBtn.title = "逐筆快速回放（每 0.1 秒一筆，非原始時間比例）";
         this.els.playbackBtn.innerHTML = '❚❚'; 
         this.isLiveMode = false;
 
@@ -1152,8 +1226,8 @@ class UIManager {
                 this.els.playbackSlider.value = current;
                 this.renderPlaybackFrame(current);
             } else {
-                this.stopPlayback();
-                this.isLiveMode = true; 
+                this.isLiveMode = true;
+                this.stopPlayback(); 
             }
         }, 100); 
     }
@@ -1165,6 +1239,7 @@ class UIManager {
             clearInterval(this.playbackInterval);
             this.playbackInterval = null;
         }
+        this.mapManager.timeOrder = this.currentMode === "recording" || !this.isLiveMode;
         this.mapManager.requestSort();
     }
 
@@ -1187,26 +1262,27 @@ class UIManager {
                 const diffSec = Math.max(0, Math.floor((endMs - currentMs) / 1000));
                 const mm = Math.floor(diffSec / 60).toString().padStart(2, '0');
                 const ss = (diffSec % 60).toString().padStart(2, '0');
-                this.els.playbackLabel.innerText = `-${mm}:${ss}`;
+                this.els.playbackLabel.innerText = `快速回放 -${mm}:${ss}`;
             }
         }
         this.mapManager.updateVisibleHistory(record.timestamp);
         
-        if (record.lat && record.lon) {
-            this.mapManager.updateCurrentPosition(record.lat, record.lon, this.els.autoCenter.checked);
-        }
+        this.mapManager.timeOrder = this.currentMode === "recording" || this.isPlaying || !this.isLiveMode;
+        this.mapManager.requestSort();
+        this.mapManager.updateCurrentPosition(record.lat, record.lon, this.els.autoCenter.checked);
+        this.updateRealtimeData(record);
 
         this.updateWindCompass(record);
 
         if (this.chart) {
             const slicedData = this.sortedHistoryData.slice(0, index + 1);
-            const values = slicedData.map(d => (d.conc !== null && d.conc >= 0 && d.status !== 'Conc Lost' && d.status !== 'All Lost') ? d.conc : null);
+            const values = slicedData.map(d => (Number.isFinite(d.conc) && d.status !== 'Conc Lost' && d.status !== 'All Lost') ? d.conc : null);
             
-            let currentMax = 0;
+            let currentMax = -Infinity;
             let currentMaxUnit = Config.concUnit || "";
             for (let i = 0; i < slicedData.length; i++) {
                 let d = slicedData[i];
-                if (d.conc !== null && d.conc >= 0 && d.status !== 'Conc Lost' && d.status !== 'All Lost') {
+                if (Number.isFinite(d.conc) && d.status !== 'Conc Lost' && d.status !== 'All Lost') {
                     if (d.conc > currentMax) {
                         currentMax = d.conc;
                         if (d.conc_unit) currentMaxUnit = d.conc_unit; // 記錄最大值當下的單位
@@ -1217,8 +1293,8 @@ class UIManager {
             }
 
             if (this.els.concMax) {
-                this.els.concMax.innerText = `Max: ${currentMax} ${currentMaxUnit}`;
-                this.els.concMax.style.display = "block";
+                this.els.concMax.innerText = Number.isFinite(currentMax) ? `Max: ${currentMax} ${currentMaxUnit}` : "";
+                this.els.concMax.style.display = Number.isFinite(currentMax) ? "block" : "none";
             }
 
             this.chart.data.labels = slicedData.map(d => d.timestamp.split(' ')[1]);
@@ -1370,26 +1446,27 @@ class UIManager {
         if (!this.chart || !historyData) return;
         
         const rawSorted = Object.values(historyData)
+            .filter(d => d && d.status !== 'Unmatched')
             .sort(byTime);
         this.sortedHistoryData = rawSorted;
 
-        const allValues = this.sortedHistoryData.map(d => (d.conc !== null && d.conc >= 0 && d.status !== 'Conc Lost' && d.status !== 'All Lost') ? d.conc : null);
+        const allValues = this.sortedHistoryData.map(d => (Number.isFinite(d.conc) && d.status !== 'Conc Lost' && d.status !== 'All Lost') ? d.conc : null);
         
         if (this.els.playbackSlider) {
-            this.els.playbackSlider.max = this.sortedHistoryData.length - 1;
+            this.els.playbackSlider.max = Math.max(0,this.sortedHistoryData.length - 1);
             if (this.isLiveMode) {
-                this.els.playbackSlider.value = this.sortedHistoryData.length - 1;
+                this.els.playbackSlider.value = Math.max(0,this.sortedHistoryData.length - 1);
                 if (this.els.playbackLabel) {
                     this.els.playbackLabel.innerText = "-00:00";
                 }
             }
         }
 
-        let globalMax = 0;
+        let globalMax = -Infinity;
         let globalMaxUnit = Config.concUnit || ""; 
         for (let i = 0; i < this.sortedHistoryData.length; i++) {
             let d = this.sortedHistoryData[i];
-            if (d.conc !== null && d.conc >= 0 && d.status !== 'Conc Lost' && d.status !== 'All Lost') {
+            if (Number.isFinite(d.conc) && d.status !== 'Conc Lost' && d.status !== 'All Lost') {
                 if (d.conc > globalMax) {
                     globalMax = d.conc;
                     if (d.conc_unit) globalMaxUnit = d.conc_unit; 
@@ -1401,10 +1478,11 @@ class UIManager {
         
         this.chart.options.scales.y.suggestedMax = (globalMax > 0) ? globalMax * 1.05 : 10;
         delete this.chart.options.scales.y.max;
-        this.chart.options.scales.y.min = 0;
+        delete this.chart.options.scales.y.min;
+        this.chart.options.scales.y.suggestedMin = 0;
 
         if (this.els.concMax) {
-            if (globalMax > 0) {
+            if (Number.isFinite(globalMax)) {
                 this.els.concMax.innerText = `Max: ${globalMax} ${globalMaxUnit}`;
                 this.els.concMax.style.display = "block";
             } else {
@@ -1421,17 +1499,15 @@ class UIManager {
                 const lastRecord = this.sortedHistoryData[this.sortedHistoryData.length - 1];
                 this.mapManager.updateVisibleHistory(lastRecord.timestamp);
 
-                if (lastRecord.lat != null && lastRecord.lon != null) {
-                    // 覆寫小人座標
-                    this.mapManager.updateCurrentPosition(lastRecord.lat, lastRecord.lon, this.els.autoCenter.checked);
-                    // 同步覆寫右側的狀態面板，確保面板能正確顯示「Conc 訊號中斷」
+                if (this.currentMode !== 'recording') {
+                    this.mapManager.updateCurrentPosition(lastRecord.lat,lastRecord.lon,this.els.autoCenter.checked);
                 }
                 
-                if (this.currentMode === 'recording') {
-                    this.updateRealtimeData(lastRecord);
+                if (this.currentMode !== 'recording') this.updateWindCompass(lastRecord);
+                else if (lastRecord.status === 'GPS Lost' && this.liveSensorState === 'gps_lost' && this.isFreshMeasurement(lastRecord)) {
+                    this.lastMeasurementReceived=Date.now(); this.updateRealtimeData(lastRecord); this.updateWindCompass(lastRecord);
                 }
 
-                this.updateWindCompass(lastRecord);
             }
         }
     }
@@ -1455,7 +1531,7 @@ class UIManager {
                 this.els.windObsTime.innerText = `觀測時間：--:--:--`;
             }
             if (this.els.windUpdateTime) {
-                this.els.windUpdateTime.innerText = `更新於 --:--`;
+                this.els.windUpdateTime.innerText = `配對紀錄時間 --:--`;
             }
             // 箭頭歸零，並降低透明度表示當前無有效資料
             if (this.els.windArrow) {
@@ -1499,7 +1575,7 @@ class UIManager {
             if (timeMatch) updateTime = timeMatch[0];
         }
         if (this.els.windUpdateTime) {
-            this.els.windUpdateTime.innerText = `更新於 ${updateTime}`;
+            this.els.windUpdateTime.innerText = `配對紀錄時間 ${updateTime}`;
         }
 
         // 更新風標箭頭旋轉角度
@@ -1507,18 +1583,68 @@ class UIManager {
         this.els.windArrow.style.transform = `rotate(${rotationDegree}deg)`;
     }
 
+    setWarning(el, message) {
+        if (!el) return;
+        el.textContent = message || '';
+        el.style.display = message ? 'block' : 'none';
+    }
+
+    syncHistoryUnit(history, locked) {
+        const firstOrRecovery = !this.historyUnitReady || this.historyUnitError;
+        this.historyUnitReady = true;
+        let next;
+        try {
+            next = historyMeasurementUnit(history, locked);
+        } catch (err) {
+            this.historyUnitError = true;
+            this.setWarning(this.els.unitWarning, `濃度圖表及點位暫停顯示：${err.message}`);
+            return false;
+        }
+        const changed = next !== this.historyUnit;
+        this.historyUnit = next;
+        this.historyUnitError = false;
+        this.setWarning(this.els.unitWarning, '');
+        // Do not re-apply defaults on every live sample (preserve local thresholds).
+        if (firstOrRecovery || changed) this.applyMeasurementUnit();
+        return true;
+    }
+
+    applyMeasurementUnit() {
+        if (!this.historyUnitReady || this.historyUnitError) return;
+        const inst = instrumentForUnit(this.historyUnit) || this.configInstrument || 'PID';
+        if (Config.concInstrument !== inst || Config.concUnit !== UNIT_BY_INSTRUMENT[inst]) {
+            Config.concInstrument = inst;
+            Config.concUnit = UNIT_BY_INSTRUMENT[inst];
+            this.thresholds = { ...Config.DEFAULT_THRESHOLDS[inst] };
+            this._lastPersistKey = null;
+            for (const key of ['a','b','c']) this.els.inputs[key].value = this.thresholds[key];
+            this.updateThresholdDisplay();
+            this.mapManager.refreshColors(this.getColor.bind(this));
+        }
+        if (this.els.thresholdTitle) {
+            const hint = Config.userRole === 'admin' ? '(Enter 儲存)' : '(本地端預覽)';
+            this.els.thresholdTitle.textContent = `濃度閾值設定 (${Config.concUnit}) ${hint}`;
+        }
+        this.resolveThresholds();
+    }
+
     syncConfigFromBackend(data) {
-        if (!data) return;
+        this.configLoaded = true;
+        if (!data) {
+            this.configSynced = false;
+            this.configInstrument = null;
+            this.applyMeasurementUnit();
+            return;
+        }
         Config.gpsIp = data.gps_ip || ""; 
         Config.gpsPort = data.gps_port || ""; 
 
-        Config.concInstrument = data.conc_instrument || "PID"; // 🔥 接收儀器名稱
+        this.configInstrument = UNIT_BY_INSTRUMENT[data.conc_instrument] ? data.conc_instrument : instrumentForUnit(normalizeMeasurementUnit(data.conc_unit));
         Config.concSerial = data.conc_serial || "";
         Config.concIp = data.conc_ip || "";
         Config.concPort = data.conc_port || "";
-        Config.concUnit = data.conc_unit || "";
         this.configSynced = true;
-        this.resolveThresholds();
+        this.applyMeasurementUnit();
 
         Config.timeDelay = data.time_delay !== undefined ? data.time_delay : 0; 
 
@@ -1526,12 +1652,6 @@ class UIManager {
         Config.cameraIndex = data.camera_index !== undefined ? data.camera_index : 0;
 
         if (!this.els.modal.classList.contains('hidden')) this.fillSettingsInputs();
-        
-        if (this.els.thresholdTitle) {
-            const unitText = Config.concUnit ? ` (${escapeHtml(Config.concUnit)})` : "";
-            this.els.thresholdTitle.innerHTML = 
-                `濃度閾值設定${unitText} <span style="font-size: 11px; color: #999; font-weight: normal;">(Enter 儲存)</span>`;
-        }
     }
 
     // ===== 閾值：每種儀器各存一份 =====
@@ -1561,7 +1681,8 @@ class UIManager {
     //      但 TSI 若正好是舊版自動存入的 200/500/800，視為沒設定過
     //   3) 其他 -> 該儀器的預設值
     resolveThresholds() {
-        if (!(this.configSynced && this.thrByInstLoaded && this.thrActiveLoaded)) return;
+        if (!this.historyUnitReady || this.historyUnitError || !this.configLoaded ||
+            !(this.historyUnit || this.configSynced) || !this.thrByInstLoaded || !this.thrActiveLoaded) return;
         const inst = Config.concInstrument;
         const def = Config.DEFAULT_THRESHOLDS[inst] || Config.DEFAULT_THRESHOLDS.PID;
         const saved = this.thrByInst ? this.normalizeThresholds(this.thrByInst[inst]) : null;
@@ -1571,7 +1692,8 @@ class UIManager {
         if (saved) {
             vals = saved; source = 'saved';
         } else {
-            const legacy = this.thrByInst ? null : active;
+            // A legacy active threshold is only trustworthy when its instrument is known.
+            const legacy = this.thrByInst || this.configInstrument !== inst ? null : active;
             const oldAutoDefault = legacy && legacy.a === 200 && legacy.b === 500 && legacy.c === 800;
             if (legacy && !(inst === 'TSI' && oldAutoDefault)) { vals = legacy; source = 'legacy'; }
             else { vals = { a: def.a, b: def.b, c: def.c }; source = 'default'; }
@@ -1706,7 +1828,7 @@ class UIManager {
         this.currentEditEventId = id;
         this.els.eventNote.value = data.note || '';
         
-        this.eventImagesBase64 = data.images ? [...data.images] : (data.image ? [data.image] : []);
+        this.eventImagesBase64 = (Array.isArray(data.images) ? data.images : (typeof data.image === "string" ? [data.image] : [])).filter(s=>typeof s === "string" && s.startsWith("data:image/"));
         this.renderPreviewContainer();
         
         this.els.eventPhoto.value = ''; 
@@ -1763,7 +1885,7 @@ class UIManager {
             });
         }
 
-        this.els.btnSaveBackend.addEventListener('click', () => {
+        this.els.btnSaveBackend.addEventListener('click', async () => {
             set(ref(this.db, `${Config.dbRootPath}/control/command`), "preview_stop");
 
             const updateData = {}; 
@@ -1813,6 +1935,13 @@ class UIManager {
             btn.disabled = true; 
             const isProjectChanged = (updateData.project_name && updateData.project_name !== Config.dbRootPath); 
             
+            try {
+                await checkProjectMeasurementUnit(this.db, p || Config.dbRootPath, UNIT_BY_INSTRUMENT[inst]);
+            } catch (err) {
+                alert(`無法套用設定：${err.message}`);
+                btn.disabled = false; btn.innerText = originalText;
+                return;
+            }
             if (isProjectChanged) { 
                 btn.innerText = "切換中..."; 
                 this.setInterfaceMode('switching', "切換中", "gray", "offline"); 
@@ -1984,43 +2113,41 @@ class UIManager {
         btn.disabled = true;
         btn.innerText = '照片處理中...';
 
-        const processFile = (file) => {
-            return new Promise((resolve) => {
-                const reader = new FileReader();
-                reader.onload = (evt) => {
-                    const img = new Image();
-                    img.onload = () => {
+        const processFile = (file) => new Promise((resolve, reject) => {
+            if (!/^image\//i.test(file.type) || file.size > 10 * 1024 * 1024) {
+                reject(new Error('請選擇 10 MB 以下的圖片')); return;
+            }
+            const reader = new FileReader();
+            reader.onerror = reader.onabort = () => reject(new Error('照片讀取失敗'));
+            reader.onload = (evt) => {
+                const img = new Image();
+                img.onerror = () => reject(new Error('圖片無法解碼'));
+                img.onload = () => {
+                    try {
+                        if (!img.width || !img.height) throw new Error('圖片尺寸無效');
+                        const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
                         const canvas = document.createElement('canvas');
-                        const MAX_WIDTH = 1280; 
-                        let width = img.width;
-                        let height = img.height;
-                        
-                        if (width > MAX_WIDTH) {
-                            height *= MAX_WIDTH / width;
-                            width = MAX_WIDTH;
-                        }
-                        
-                        canvas.width = width;
-                        canvas.height = height;
-                        const ctx = canvas.getContext('2d');
-                        ctx.drawImage(img, 0, 0, width, height);
-                        
+                        canvas.width = Math.max(1, Math.round(img.width * scale));
+                        canvas.height = Math.max(1, Math.round(img.height * scale));
+                        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
                         resolve(canvas.toDataURL('image/jpeg', 0.7));
-                    };
-                    img.src = evt.target.result;
+                    } catch (err) { reject(err); }
                 };
-                reader.readAsDataURL(file);
-            });
-        };
-
-        const newB64Images = await Promise.all(Array.from(files).map(processFile));
-        this.eventImagesBase64.push(...newB64Images);
-        
-        this.renderPreviewContainer();
-        this.els.eventPhoto.value = ''; 
-        
-        btn.disabled = false;
-        btn.innerText = originalText;
+                img.src = evt.target.result;
+            };
+            reader.readAsDataURL(file);
+        });
+        try {
+            const newB64Images = await Promise.all(Array.from(files).map(processFile));
+            this.eventImagesBase64.push(...newB64Images);
+            this.renderPreviewContainer();
+        } catch (err) {
+            alert('照片處理失敗：' + err.message);
+        } finally {
+            this.els.eventPhoto.value = '';
+            btn.disabled = false;
+            btn.innerText = originalText;
+        }
     }
 
     saveEventMarker() {
@@ -2076,7 +2203,15 @@ class UIManager {
         }
     }
 
+    isFreshMeasurement(data) {
+        const ts = Date.parse(String(data?.timestamp || '').replace(' ', 'T'));
+        const age = Date.now() + (this.serverTimeOffset || 0) - ts;
+        const delay = Number(Config.timeDelay) || 0;
+        return Number.isFinite(ts) && age >= -2000 && age <= (Math.max(0,delay)+6)*1000;
+    }
     updateRealtimeData(data) {
+        if (this.historyUnitError) data = {};
+        if (this.els.time) { this.els.time.innerText = data?.timestamp || "-"; this.els.time.title="最後量測紀錄時間"; }
         if (!data || Object.keys(data).length === 0) {
             this.els.coords.innerText = "-";
             this.els.coords.style.color = 'black';
@@ -2085,7 +2220,8 @@ class UIManager {
             return;
         }
 
-        const status = data.status;
+        const liveState = this.currentMode === 'recording' && this.isLiveMode ? this.liveSensorState : null;
+        const status = ({conc_lost: 'Conc Lost', gps_lost: 'GPS Lost', all_lost: 'All Lost'})[liveState] || data.status;
 
         if (status === 'Connecting') {
             this.els.coords.innerText = "連線中...";
@@ -2121,6 +2257,8 @@ class UIManager {
 
     setInterfaceMode(mode, statusText, statusColor = 'gray', statusClass = 'offline') {
         this.currentMode = mode;
+        this.mapManager.timeOrder = mode === 'recording' || (this.isPlaying || !this.isLiveMode);
+        this.updateScreenshotAvailability();
         const thresholdInputs = Object.values(this.els.inputs);
         this.els.statusText.innerText = statusText;
         this.els.statusText.style.color = statusColor;
@@ -2162,19 +2300,20 @@ class UIManager {
                 this.els.btnDownload.classList.remove('hidden');
                 this.els.btnOpenSettings.classList.remove('hidden');
                 
-                if (this.els.playbackPanel) this.els.playbackPanel.style.display = 'flex';
+                if (this.els.playbackPanel) this.els.playbackPanel.style.display = this.historyUnitError ? 'none' : 'flex';
                 
                 this.isRecording = false;
                 this.mapManager.requestSort();
                 break;
 
             case 'offline':
+                this.isRecording = false;
                 this.els.controlBar.style.display = ''; 
                 this.els.btnUpload.classList.remove('hidden'); 
                 this.els.btnDownload.classList.remove('hidden'); 
                 this.els.btnOpenSettings.classList.remove('hidden');
                 
-                if (this.els.playbackPanel) this.els.playbackPanel.style.display = 'flex';
+                if (this.els.playbackPanel) this.els.playbackPanel.style.display = this.historyUnitError ? 'none' : 'flex';
                 this.mapManager.requestSort();
                 break;
 
@@ -2209,12 +2348,20 @@ class UIManager {
     }
 
     // 截圖：地圖 + 右側閾值與趨勢圖，存成 PNG 到下載資料夾
+    updateScreenshotAvailability() {
+        const btn = this.mapManager.screenshotBtn;
+        if (!btn) return;
+        const blocked = this.currentMode === 'recording' || this.currentMode === 'switching' || this.screenshotBusy || this.captureBlockedByLastStatus || this.commandPending === 'start';
+        btn.classList.toggle('leaflet-disabled', !!blocked);
+        btn.setAttribute('aria-disabled', String(!!blocked));
+        btn.title = blocked ? (this.screenshotBusy ? '截圖中...' : '測繪期間無法截圖') : '截圖（地圖 + 閾值 + 趨勢圖），存成 PNG';
+    }
     async takeScreenshot() {
         const btn = this.mapManager.screenshotBtn;
+        if (this.currentMode === 'recording' || this.currentMode === 'switching' || this.captureBlockedByLastStatus || this.commandPending === 'start') return;
         if (!btn || btn.classList.contains('leaflet-disabled')) return;   // 截圖進行中不重複觸發
-        const originalTitle = btn.title;
-        btn.classList.add('leaflet-disabled');
-        btn.title = '截圖中...';
+        this.screenshotBusy = true;
+        this.updateScreenshotAvailability();
         try {
             const result = await MapScreenshot.capture({
                 map: this.mapManager.map,
@@ -2226,6 +2373,7 @@ class UIManager {
                 maxText: (this.els.concMax && this.els.concMax.style.display !== 'none') ? this.els.concMax.innerText : '',
                 mainPanel: this.els.mainPanel
             });
+            if (this.currentMode === "recording" || this.currentMode === "switching" || this.captureBlockedByLastStatus || this.commandPending === "start") return;
             await MapScreenshot.download(result.canvas, Config.dbRootPath);
             if (result.failedTiles > 0) {
                 alert(`截圖已儲存，但有 ${result.failedTiles} 張底圖圖磚無法擷取（圖資來源未允許或網路逾時），該處會顯示為灰色。`);
@@ -2234,8 +2382,8 @@ class UIManager {
             console.error('截圖失敗:', err);
             alert('截圖失敗：' + (err && err.message ? err.message : err));
         } finally {
-            btn.classList.remove('leaflet-disabled');
-            btn.title = originalTitle;
+            this.screenshotBusy = false;
+            this.updateScreenshotAvailability();
         }
     }
     triggerUploadProcess() { const input = document.createElement('input'); input.type = 'file'; input.accept = '.csv'; input.style.display = 'none'; input.onchange = (e) => { const file = e.target.files[0]; if (file) this.parseAndUploadCSV(file); }; document.body.appendChild(input); input.click(); document.body.removeChild(input); }
@@ -2247,7 +2395,7 @@ class UIManager {
         if (!projectName) { alert("檔名無效"); btn.disabled = false; btn.innerText = originalText; return; } 
         
         const reader = new FileReader(); 
-        reader.onload = (e) => { 
+        reader.onload = async (e) => { 
             try { 
                 const buffer = e.target.result; 
                 let text;
@@ -2259,158 +2407,133 @@ class UIManager {
                 } 
                 
                 const parseCSV = (str) => {
-                    let firstLine = str.split('\n')[0];
-                    let delimiter = ',';
-                    if (firstLine.includes(';')) delimiter = ';';
-                    else if (firstLine.includes('\t')) delimiter = '\t';
-
-                    const out = [];
-                    let row = [], col = '', quote = false;
+                    str = str.replace(/^\uFEFF/, '');
+                    const first = str.split(/\r?\n/)[0];
+                    const delimiter = first.includes('\t') ? '\t' : first.includes(';') ? ';' : ',';
+                    const out = []; let row = [], field = '', quoted = false, closed = false;
+                    const add = () => { row.push(field); field = ''; closed = false; };
+                    const end = () => { add(); if (row.some(v => v.trim() !== '')) out.push(row); row = []; };
                     for (let i = 0; i < str.length; i++) {
-                        let c = str[i], nc = str[i+1];
-                        if (c === '"' && quote && nc === '"') {
-                            col += '"'; i++; // 處理雙引號跳脫
-                        } else if (c === '"') {
-                            quote = !quote;  // 進入或離開字串模式
-                        } else if (c === delimiter && !quote) {
-                            row.push(col.trim()); col = '';
-                        } else if ((c === '\n' || c === '\r') && !quote) {
-                            if (c === '\r' && nc === '\n') i++; // 處理 Windows 換行
-                            row.push(col.trim());
-                            if (row.length > 1 || row[0] !== '') out.push(row);
-                            row = []; col = '';
-                        } else {
-                            col += c;
-                        }
+                        const c = str[i];
+                        if (quoted) {
+                            if (c === '"' && str[i+1] === '"') { field += '"'; i++; }
+                            else if (c === '"') { quoted = false; closed = true; }
+                            else field += c;
+                        } else if (c === delimiter) add();
+                        else if (c === '\n' || c === '\r') { if (c === '\r' && str[i+1] === '\n') i++; end(); }
+                        else if (c === '"' && field === '' && !closed) quoted = true;
+                        else if (c === '"' || closed) throw new Error('CSV 引號格式錯誤');
+                        else field += c;
                     }
-                    if (col !== '' || row.length > 0) {
-                        row.push(col.trim());
-                        if (row.length > 1 || row[0] !== '') out.push(row);
-                    }
+                    if (quoted) throw new Error('CSV 引號未閉合');
+                    if (row.length || field !== '' || closed) end();
                     return out;
                 };
-
                 const rows = parseCSV(text);
-                if (rows.length < 2) throw new Error("CSV 為空或格式錯誤"); 
-                
-                const uploadData = {}; 
-                const uploadEvents = {}; 
-                const canWriteNotes = Config.userRole === 'admin';   // 註記與照片只有管理員(role=admin)可以寫入
-                let skippedNoteRows = 0;
-                let count = 0; 
-                let lastRecord = null; 
-
-                for (let i = 1; i < rows.length; i++) { 
-                    let cols = rows[i]; 
-
-                    // 救援模式：自動修復舊版無逗號的資料
-                    if (cols.length < 4 && cols[0] && cols[0].split(' ').length >= 6) {
-                        const parts = cols[0].trim().replace(/\s+/g, ' ').split(' ');
-                        if (parts[0].includes('/') && parts[1].includes(':')) {
-                            cols = [
-                                `${parts[0]} ${parts[1]}`, 
-                                parts[2], parts[3], parts[4], parts[5], 
-                                parts.slice(6).join(' '), 
-                                "", "", "", "", "", ""
-                            ];
+                if (rows.length < 2) throw new Error('CSV 為空或格式錯誤');
+                const header = rows[0].map(v=>v.trim().toLowerCase());
+                const required = ['timestamp','lat','lon','conc','conc_unit','status'];
+                if (new Set(header).size !== header.length || required.some(k=>!header.includes(k))) throw new Error('CSV 缺少必要欄位或欄位名稱重複');
+                const columns = [...required,'wind_speed','wind_dir','temperature','humidity','note','images','station_name','wind_time'];
+                const uploadData = {}, uploadEvents = {};
+                const canWriteNotes = Config.userRole === 'admin';
+                let skippedNoteRows = 0, count = 0, lastRecord = null;
+                const number = (v, name, lo=-Infinity, hi=Infinity) => {
+                    if (v === '') return null;
+                    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(v)) throw new Error(name+' 格式錯誤');
+                    const n=Number(v); if (!Number.isFinite(n)||n<lo||n>hi) throw new Error(name+' 超出有效範圍'); return n;
+                };
+                const timestamp = v => {
+                    const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(v);
+                    if (!m) throw new Error('timestamp 格式錯誤');
+                    const [y,mo,d,h,mi,se] = m.slice(1).map(x=>Number(x||0));
+                    const dt = new Date(Date.UTC(y,mo-1,d,h,mi,se));
+                    if (dt.getUTCFullYear()!==y || dt.getUTCMonth()+1!==mo || dt.getUTCDate()!==d || dt.getUTCHours()!==h || dt.getUTCMinutes()!==mi || dt.getUTCSeconds()!==se) throw new Error('timestamp 日期或時間不存在');
+                    return `${y}-${String(mo).padStart(2,'0')}-${String(d).padStart(2,'0')} ${[h,mi,se].map(n=>String(n).padStart(2,'0')).join(':')}`;
+                };
+                for (let i=1;i<rows.length;i++) {
+                    try {
+                        if (rows[i].length!==header.length) throw new Error('欄位數量不符');
+                        const cols=columns.map(k=>header.includes(k)?rows[i][header.indexOf(k)].trim():'');
+                        if (cols[5] === 'Unmatched') continue;
+                        const timestampStr=timestamp(cols[0]);
+                        const lat=number(cols[1],'lat',-90,90), lon=number(cols[2],'lon',-180,180);
+                        if ((lat===null)!==(lon===null)) throw new Error('經緯度須同時存在或同時留空');
+                        let conc=number(cols[3],'conc');
+                        const status=cols[5] || (lat===null?'GPS Lost':conc===null?'Conc Lost':'A');
+                        if (!['A','V','GPS Lost','Conc Lost','All Lost','Connecting'].includes(status)) throw new Error('status 無效');
+                        if (['Conc Lost','All Lost','Connecting'].includes(status)) conc=null;
+                        if (status==='A' && (lat===null||conc===null)) throw new Error('正常量測缺少座標或濃度');
+                        const record={timestamp:timestampStr,lat,lon,conc,conc_unit:cols[4],status};
+                        for (const [idx,k,lo,hi] of [[6,'wind_speed',0,Infinity],[7,'wind_dir',0,360],[8,'temperature',-Infinity,Infinity],[9,'humidity',0,100]]) {
+                            const n=number(cols[idx],k,lo,hi); if(n!==null) record[k]=n;
                         }
-                    }
-
-                    const timestampStr = cols[0] ? cols[0] : "";
-                    if (!timestampStr) continue; 
-
-                    let parsedLat = parseFloat(cols[1]);
-                    let parsedLon = parseFloat(cols[2]);
-                    let parsedConc = parseFloat(cols[3]);
-                    let wind_speed = (cols[6] !== undefined && cols[6] !== "") ? parseFloat(cols[6]) : null;
-                    let wind_dir = (cols[7] !== undefined && cols[7] !== "") ? parseFloat(cols[7]) : null;
-                    let temperature = (cols[8] !== undefined && cols[8] !== "") ? parseFloat(cols[8]) : null;
-                    let humidity = (cols[9] !== undefined && cols[9] !== "") ? parseFloat(cols[9]) : null;
-                    let note = cols[10] ? cols[10] : "";
-                    let imagesStr = cols[11] ? cols[11] : "";
-                    let stationName = cols[12] ? cols[12] : "";
-                    let windTimeStr = cols[13] ? cols[13] : "";
-
-                    const record = { 
-                        timestamp: timestampStr, 
-                        lat: isNaN(parsedLat) ? null : parsedLat, 
-                        lon: isNaN(parsedLon) ? null : parsedLon, 
-                        conc: isNaN(parsedConc) ? null : parsedConc,
-                        conc_unit: cols[4] ? cols[4] : "", 
-                        status: cols[5] ? cols[5] : "" 
-                    }; 
-
-                    if (wind_speed !== null && !isNaN(wind_speed)) record.wind_speed = wind_speed;
-                    if (wind_dir !== null && !isNaN(wind_dir)) record.wind_dir = wind_dir;
-                    if (temperature !== null && !isNaN(temperature)) record.temperature = temperature;
-                    if (humidity !== null && !isNaN(humidity)) record.humidity = humidity;
-                    if (stationName) record.station_name = stationName;
-                    if (windTimeStr) record.wind_time = windTimeStr;
-                    
-                    if (record.timestamp) { 
-                        const key = `record_${Date.now()}_${String(i).padStart(6, '0')}`; 
-                        uploadData[key] = record; 
-                        if (record.lat !== null && record.lon !== null) {
-                            lastRecord = record; 
-                        } 
-                        count++; 
-                    } 
-                    
-                    // 非管理員上傳時只上傳數據；CSV 內的註記與照片一律忽略
-                    if (!canWriteNotes && (note !== "" || (imagesStr !== "" && imagesStr !== "[]"))) {
-                        skippedNoteRows++;
-                        note = "";
-                        imagesStr = "";
-                    }
-                    if (imagesStr === "[]") imagesStr = "";
-                    
-                    // 還原註記與圖片
-                    if (note !== "" || imagesStr !== "") {
-                        let parsedImages = [];
-                        if (imagesStr !== "") {
-                            try { parsedImages = JSON.parse(imagesStr); } 
-                            catch(err) { /* 如果字串有誤就直接留空陣列 */ }
+                        if(cols[12]) record.station_name=cols[12]; if(cols[13]) record.wind_time=cols[13];
+                        const key=`record_${Date.now()}_${String(i).padStart(6,'0')}`;
+                        uploadData[key]=record; count++;
+                        if (status==='A' && lat!==null && lon!==null && (!lastRecord || timestampStr>=lastRecord.timestamp)) lastRecord=record;
+                        let note=cols[10], imagesStr=cols[11];
+                        if (!canWriteNotes && (note || (imagesStr && imagesStr!=='[]'))) { skippedNoteRows++; continue; }
+                        if (imagesStr==='[]') imagesStr='';
+                        if (note || imagesStr) {
+                            let images=[];
+                            if (imagesStr) {
+                                images=JSON.parse(imagesStr);
+                                if(!Array.isArray(images)||images.some(v=>typeof v!=='string'||!/^data:image\/(?:jpeg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(v))) throw new Error('images 不是有效圖片陣列');
+                            }
+                            uploadEvents[`event_${Date.now()}_${String(i).padStart(6,'0')}`]={timestamp:timestampStr,lat,lon,note,images};
                         }
-                        const eventKey = `event_${Date.now()}_${String(i).padStart(6, '0')}`;
-                        uploadEvents[eventKey] = {
-                            timestamp: timestampStr,
-                            lat: record.lat,
-                            lon: record.lon,
-                            note: note,
-                            images: parsedImages
-                        };
-                    }
-                } 
-                if (count === 0) throw new Error("無有效數據"); 
+                    } catch(err) { throw new Error(`CSV 第 ${i+1} 筆（含標題）: ${err.message}`); }
+                }
+                if (count === 0) throw new Error("無有效數據");
+                const importedUnit = historyMeasurementUnit(uploadData);
+                if (!importedUnit) throw new Error('CSV 無可辨識濃度單位的量測資料。');
+                const importedInstrument = instrumentForUnit(importedUnit);
+                for (const record of Object.values(uploadData)) {
+                    if (record.conc != null) record.conc_unit = importedUnit;
+                }
+                // Validate the destination even if the filename points to another project.
+                await checkProjectMeasurementUnit(this.db, projectName, importedUnit);
+
 
                 const noteNotice = (!canWriteNotes && skippedNoteRows > 0)
                     ? `\n\n（您不是管理員：CSV 內 ${skippedNoteRows} 筆註記/照片不會上傳，雲端既有的註記也不會被更動。）`
                     : '';
-                if (!confirm(`即將上傳至專案「${projectName}」。若該專案已有資料，將會被覆蓋。\n確定要繼續嗎？` + noteNotice)) {
+                if (!confirm(`即將上傳至專案「${projectName}」。若該專案已有歷史資料，將會被覆蓋（既有註記及照片保留）。請先確定後端已停止且沒有待補傳資料。\n確定要繼續嗎？` + noteNotice)) {
                     btn.disabled = false;
                     btn.innerText = originalText;
                     return;
                 }
+                const targetStatus = (await get(ref(this.db, `${projectName}/status`))).val();
+                const targetHeartbeat = (await get(ref(this.db, `${projectName}/heartbeat`))).val();
+                if (targetStatus && ['active','connecting','gps_lost','conc_lost','all_lost','switching'].includes(targetStatus.state)
+                    && Number.isFinite(targetHeartbeat) && Date.now()-targetHeartbeat < 30000) throw new Error('目標專案仍在測繪或切換中，請先停止');
+                await checkProjectMeasurementUnit(this.db, projectName, importedUnit, true);
                 const updates = {}; 
                 updates[`${projectName}/history`] = uploadData; 
                 
-                // 註記只有管理員可以寫入或清除；非管理員上傳時完全不碰雲端的註記
-                if (canWriteNotes) {
-                    if (Object.keys(uploadEvents).length > 0) {
-                        updates[`${projectName}/events`] = uploadEvents;
-                    } else {
-                        updates[`${projectName}/events`] = null; 
+                // Preserve existing annotations/photos. Only import nonempty fields; no bulk delete.
+                if (canWriteNotes && Object.keys(uploadEvents).length) {
+                    const existing = (await get(ref(this.db, `${projectName}/events`))).val() || {};
+                    for (const [id,event] of Object.entries(uploadEvents)) {
+                        const found = Object.entries(existing).find(([,old])=>old && old.timestamp===event.timestamp);
+                        if (found) {
+                            const [oldId,old] = found;
+                            // Existing notes/photos take precedence; fill only missing content.
+                            const merged = {...old, note:old.note || event.note,
+                                images:Array.isArray(old.images)&&old.images.length?old.images:(typeof old.image==='string'?[old.image]:event.images)};
+                            updates[`${projectName}/events/${oldId}`]=merged;
+                        } else updates[`${projectName}/events/${id}`]=event;
                     }
                 }
-                
-                if (lastRecord) updates[`${projectName}/latest`] = lastRecord; 
+                updates[`${projectName}/latest`] = lastRecord || null;
 
                 update(ref(this.db), updates).then(() => { 
                     const isDiff = (projectName !== Config.dbRootPath); 
                     if (isDiff) { 
                         alert(`上傳成功，切換至: ${projectName}`); 
                         if (Config.userRole === 'admin') {
-                            set(ref(this.db, `${Config.dbRootPath}/control/config_update`), { project_name: projectName }); 
+                            set(ref(this.db, `${Config.dbRootPath}/control/config_update`), { project_name: projectName, conc_instrument: importedInstrument }); 
                         }
                         const url = new URL(window.location.href); 
                         url.searchParams.set('path', projectName); 
@@ -2436,6 +2559,7 @@ class UIManager {
                 btn.innerText = originalText; 
             } 
         }; 
+        reader.onerror = reader.onabort = () => { alert("CSV 讀取失敗"); btn.disabled=false; btn.innerText=originalText; };
         reader.readAsArrayBuffer(file); 
     }
 
@@ -2492,9 +2616,10 @@ class UIManager {
                 const humd = (row.humidity !== undefined && row.humidity !== null) ? row.humidity : "";
                 // 抓取對應的註記與圖片
                 const ev = eventsMap[t];
-                const note = ev && ev.note ? ev.note : "";
+                const rawNote = ev && ev.note ? String(ev.note) : "";
+                const note = /^\s*=/.test(rawNote) ? "'" + rawNote : rawNote;
                 // 將圖片陣列轉為 JSON 字串方便儲存
-                const images = ev && ev.images ? JSON.stringify(ev.images) : "";
+                const images = ev && Array.isArray(ev.images) ? JSON.stringify(ev.images) : (ev && typeof ev.image === "string" ? JSON.stringify([ev.image]) : "");
 
                 csvContent += `${t},${lat},${lon},${conc},${unit},${st},${w_spd},${w_dir},${temp},${humd},${escapeCSV(note)},${escapeCSV(images)},${escapeCSV(row.station_name)},${escapeCSV(row.wind_time)}\n`; 
             }); 
@@ -2514,11 +2639,40 @@ class UIManager {
         } 
     }
 
-    toggleRecordingCommand() { set(ref(this.db, `${Config.dbRootPath}/control/command`), this.isRecording ? "stop" : "start"); }
-    startClock() { setInterval(() => this.els.time.innerText = new Date().toLocaleTimeString('zh-TW', { hour12: false }), 1000); }
+    async toggleRecordingCommand() {
+        if (this.commandPending) return;
+        const command = this.isRecording ? 'stop' : 'start';
+        this.commandPending=command;
+        this.commandBaseline=this.lastBackendStatusSignature;
+        this.els.btnStart.disabled=true;
+        this.updateScreenshotAvailability();
+        this.commandTimer=setTimeout(()=>{
+            this.commandPending=null; this.els.btnStart.disabled=false; this.updateScreenshotAvailability();
+            alert('尚未確認後端'+(command==='start'?'開始':'停止')+'，請確認連線及 Python 日誌。');
+        }, 90000);
+        try { await set(ref(this.db, `${Config.dbRootPath}/control/command`), command); }
+        catch(err) { clearTimeout(this.commandTimer); this.commandPending=null; this.els.btnStart.disabled=false; this.updateScreenshotAvailability(); alert('指令傳送失敗：'+err.message); }
+    }
+    startClock() {
+        setInterval(() => {
+            if (this.currentMode === 'recording' && this.isLiveMode && this.lastMeasurementReceived && Date.now() - this.lastMeasurementReceived > 5000) {
+                if (!['conc_lost','all_lost'].includes(this.liveSensorState)) {
+                    this.els.conc.innerText = '等待新配對資料';
+                    this.els.conc.style.color = 'gray';
+                    if (this.liveSensorState !== 'gps_lost') { this.els.coords.innerText='等待新配對資料'; this.els.coords.style.color='gray'; }
+                    this.updateWindCompass({});
+                }
+            }
+        }, 1000);
+    }
     getColor(value) { if (value < this.thresholds.a) return Config.COLORS.GREEN; if (value < this.thresholds.b) return Config.COLORS.YELLOW; if (value < this.thresholds.c) return Config.COLORS.ORANGE; return Config.COLORS.RED; }
     
     saveThresholdSettings(isSilent = false) { 
+        if (!this.historyUnitReady || this.historyUnitError || !this.configLoaded ||
+            !(this.historyUnit || this.configSynced) || !this.thrByInstLoaded || !this.thrActiveLoaded) {
+            if (!isSilent) alert('尚未確認專案濃度單位與閾值，請確認資料後再設定。');
+            return;
+        }
         const { a: elA, b: elB, c: elC } = this.els.inputs;
         const msgBox = this.els.msgBox;
         [elA, elB, elC].forEach(el => el.classList.remove('input-error'));
@@ -2586,7 +2740,8 @@ async function main() {
 
     let lastHeartbeatReceivedTime = Date.now();
     let isHeartbeatLost = true;  // 預設為 true：一開始不信任連線，直到驗證 heartbeat
-    let isInitialLoad = true;
+    let serverOffset = 0;
+    onValue(ref(db, ".info/serverTimeOffset"), snap => { serverOffset = Number(snap.val()) || 0; uiManager.serverTimeOffset=serverOffset; });
     let cachedStatusData = null; // 用來暫存 firebase 傳來的狀態
     let refreshTimer = null;
     const scheduleRefresh = () => {   // 載入大量註記時合併成一次重繪
@@ -2599,12 +2754,28 @@ async function main() {
 
     const applyStatus = (data) => {
         if (!data || data.state === 'offline') {
+            backendState='offline';
+            if (uiManager.commandPending==='stop') { clearTimeout(uiManager.commandTimer); uiManager.commandPending=null; uiManager.els.btnStart.disabled=false; }
+            uiManager.liveSensorState='offline';
             uiManager.setInterfaceMode('offline', "未連接 Controller", "gray", "offline");
             uiManager.updateRealtimeData({}); 
             uiManager.updateWindCompass({});
             return;
         }
         backendState = data.state;
+        const recording = ['active','connecting','gps_lost','conc_lost','all_lost'].includes(data.state);
+        const signature=JSON.stringify([data.state,data.message]);
+        uiManager.lastBackendStatusSignature=signature;
+        if ((uiManager.commandPending==='start' && (recording || (['stopped','timeout'].includes(data.state) && signature!==uiManager.commandBaseline))) ||
+            (uiManager.commandPending==='stop' && ['stopped','timeout','offline'].includes(data.state))) {
+            clearTimeout(uiManager.commandTimer); uiManager.commandPending=null; uiManager.els.btnStart.disabled=false;
+        }
+        const previousSensorState = uiManager.liveSensorState;
+        if (recording && uiManager.currentMode !== 'recording') {
+            uiManager.lastMeasurementReceived = Date.now();
+            uiManager.updateRealtimeData({}); uiManager.updateWindCompass({});
+        }
+        uiManager.liveSensorState = data.state;
         const msg = data.message || "未知狀態";
         switch (data.state) {
             case 'active': uiManager.setInterfaceMode('recording', msg, '#28a745', 'active'); break;
@@ -2612,7 +2783,7 @@ async function main() {
             case 'conc_lost':
             case 'all_lost':
             case 'connecting': uiManager.setInterfaceMode('recording', msg, '#ebb400', 'connecting'); break;
-            case 'timeout': uiManager.setInterfaceMode('idle', msg, '#dc3545', 'timeout'); break;
+            case 'timeout': uiManager.setInterfaceMode('idle', msg, '#dc3545', 'timeout'); uiManager.updateRealtimeData({}); uiManager.updateWindCompass({}); break;
             case 'stopped': 
                 uiManager.setInterfaceMode('idle', msg, 'gray', 'stopped');
                 uiManager.updateRealtimeData({});
@@ -2621,6 +2792,18 @@ async function main() {
             case 'switching': uiManager.setInterfaceMode('switching', msg, 'gray', 'offline'); break;
             default: uiManager.setInterfaceMode('offline', msg, 'gray', 'offline'); break;
         }
+        // Device status is independent of history, so a missing match never fakes a disconnect.
+        if (data.state === 'conc_lost' || data.state === 'all_lost') {
+            uiManager.els.conc.innerText = 'Conc 訊號中斷';
+            uiManager.els.conc.style.color = 'gray';
+        } else if (previousSensorState === 'conc_lost' || previousSensorState === 'all_lost') {
+            if (uiManager.els.conc.innerText === 'Conc 訊號中斷') uiManager.els.conc.innerText = '-';
+        }
+        if (data.state === 'gps_lost' || data.state === 'all_lost') {
+            mapManager.updateCurrentPosition(null,null,false);
+            uiManager.els.coords.innerText = 'GPS 訊號中斷';
+            uiManager.els.coords.style.color = 'gray';
+        }
     };
 
     onValue(ref(db, `${Config.dbRootPath}/heartbeat`), (snapshot) => {
@@ -2628,21 +2811,11 @@ async function main() {
             const backendTimestamp = snapshot.val();
             const now = Date.now();
             
-            if (isInitialLoad) {
-                isInitialLoad = false;
-                // 初始檢查：如果 Firebase 上的心跳時間已經超過 180 秒，判定為殭屍狀態
-                // (給予 180 秒寬容值是為了吸收前後端電腦的 NTP 時鐘誤差)
-                if (now - backendTimestamp > 180000) {
-                    // console.warn("偵測到前次未正常關閉的殘留狀態，判定為離線。");
-                    isHeartbeatLost = true;
-                    backendState = 'offline';
-                    if (isSwitching()) {
-                        uiManager.setInterfaceMode('switching', "專案切換中... (約 1 分鐘)", "gray", "offline");
-                    } else {
-                        uiManager.setInterfaceMode('offline', "未連接 Controller", "gray", "offline");
-                    }
-                    return; 
-                }
+            if (!Number.isFinite(backendTimestamp) || Math.abs(now + serverOffset - backendTimestamp) > 30000) {
+                isHeartbeatLost = true; backendState = 'offline';
+                uiManager.setInterfaceMode(isSwitching()?'switching':'offline','未連接 Controller','gray','offline');
+                uiManager.updateRealtimeData({});
+                return;
             }
 
             // 正常的更新邏輯：記錄前端收到訊號的當下時間
@@ -2661,7 +2834,7 @@ async function main() {
         const now = Date.now();
         const diff = now - lastHeartbeatReceivedTime;
 
-        // 若超過 180 秒沒收到心跳，且當前狀態不是 offline 或是 stopped
+        // 若超過 30 秒沒收到心跳
         // 判定為「非正常關閉 (直接關閉 IDE 或斷線)」
         if (diff > 30000 && !isHeartbeatLost && backendState !== 'offline') {
             isHeartbeatLost = true;
@@ -2749,39 +2922,99 @@ async function main() {
         }
     });
 
-    onValue(ref(db, `${Config.dbRootPath}/settings/current_config`), (snapshot) => { if (snapshot.val()) uiManager.syncConfigFromBackend(snapshot.val()); });
+    onValue(ref(db, `${Config.dbRootPath}/settings/current_config`), (snapshot) => { uiManager.syncConfigFromBackend(snapshot.val()); });
     onValue(ref(db, `${Config.dbRootPath}/settings/thresholds`), (snapshot) => { uiManager.syncThresholdsFromBackend(snapshot.val()); });
     onValue(ref(db, `${Config.dbRootPath}/settings/thresholds_by_instrument`), (snapshot) => { uiManager.syncThresholdsByInstrument(snapshot.val()); });
     
-    onValue(ref(db, `${Config.dbRootPath}/history`), (snapshot) => { 
-        if(snapshot.exists()) {
-            const data = snapshot.val();
-            uiManager.updateChart(data);
-            
-            let latestWithPos = null;
-            for (const d of Object.values(data)) {
-                if (d && d.lat != null && d.lon != null && (!latestWithPos || d.timestamp > latestWithPos.timestamp)) latestWithPos = d;
-            }
-            if (latestWithPos) lastValidPosition = { lat: latestWithPos.lat, lon: latestWithPos.lon };
-
-            if (!hasInitialCentered && lastValidPosition) {
-                mapManager.updateCurrentPosition(lastValidPosition.lat, lastValidPosition.lon, true);
-                hasInitialCentered = true; 
-            }
-
-            if (localStorage.getItem('should_fit_bounds') === 'true') { 
-                if (lastValidPosition) {
-                    mapManager.updateCurrentPosition(lastValidPosition.lat, lastValidPosition.lon, true);
-                    mapManager.map.setZoom(Config.ZOOM_LEVEL);
-                }
-                localStorage.removeItem('should_fit_bounds'); 
+    let historyLoaded = false, unitLockLoaded = false;
+    let historyData = {}, unitLock = null;
+    const plottedKeys = new Map();
+    const clearPlottedHistory = () => {
+        mapManager.historyLayer.clearLayers();
+        mapManager.allMarkers = [];
+        mapManager.coordsArray = [];
+        mapManager.timestampToLayer.clear();
+        mapManager.pathLine.setLatLngs([]);
+        mapManager.lastHighlightedLayer = null;
+        mapManager.selectedPointData = null;
+        mapManager.map.closePopup();
+        mapManager.map.closeTooltip();
+        plottedKeys.clear();
+    };
+    const applyHistory = () => {
+        if (!historyLoaded || !unitLockLoaded) return;
+        const wasUnitError = uiManager.historyUnitError;
+        const previousUnit = uiManager.historyUnit;
+        if (!uiManager.syncHistoryUnit(historyData, unitLock)) {
+            if (uiManager.isPlaying) uiManager.stopPlayback();
+            uiManager.isLiveMode = true;
+            uiManager.sortedHistoryData = [];
+            uiManager.updateChart({});
+            uiManager.updateRealtimeData({});
+            if (uiManager.els.playbackPanel) uiManager.els.playbackPanel.style.display = 'none';
+            clearPlottedHistory();
+            return;
+        }
+        // If a legacy project is emptied and later re-used, do not recolor old
+        // markers of its former instrument using the new unit's thresholds.
+        if (previousUnit && previousUnit !== uiManager.historyUnit) {
+            clearPlottedHistory();
+            if (uiManager.isPlaying) uiManager.stopPlayback();
+            uiManager.isLiveMode = true;
+        }
+        if (wasUnitError && uiManager.els.playbackPanel && ['idle','offline'].includes(uiManager.currentMode)) {
+            uiManager.els.playbackPanel.style.display = 'flex';
+        }
+        // Add only new history keys, as the former onChildAdded listener did.
+        // Wait for the unit decision before plotting so PID and TSI are never mixed.
+        if ([...plottedKeys].some(([key, old]) => !historyData[key] || JSON.stringify(historyData[key]) !== old)) {
+            if (uiManager.isPlaying) uiManager.stopPlayback();
+            uiManager.isLiveMode = true;
+            clearPlottedHistory();
+        }
+        for (const [key, row] of Object.entries(historyData || {}).filter(([,row])=>row).sort((a,b)=>byTime(a[1],b[1]))) {
+            if (row && !plottedKeys.has(key)) {
+                mapManager.addHistoryPoint(row, uiManager.getColor.bind(uiManager));
+                plottedKeys.set(key, JSON.stringify(row));
             }
         }
+        uiManager.updateChart(historyData || {});
+        mapManager.requestSort();
+        let latestWithPos = null;
+        for (const d of Object.values(historyData || {})) {
+            if (d && d.lat != null && d.lon != null && (!latestWithPos || d.timestamp > latestWithPos.timestamp)) latestWithPos = d;
+        }
+        lastValidPosition = latestWithPos ? {lat:latestWithPos.lat,lon:latestWithPos.lon} : null;
+        if (!lastValidPosition && uiManager.currentMode !== "recording") mapManager.updateCurrentPosition(null,null,false);
+        if (!hasInitialCentered && lastValidPosition) {
+            mapManager.updateCurrentPosition(lastValidPosition.lat, lastValidPosition.lon, true);
+            hasInitialCentered = true;
+        }
+        if (localStorage.getItem('should_fit_bounds') === 'true') {
+            if (lastValidPosition) {
+                mapManager.updateCurrentPosition(lastValidPosition.lat, lastValidPosition.lon, true);
+                mapManager.map.setZoom(Config.ZOOM_LEVEL);
+            }
+            localStorage.removeItem('should_fit_bounds');
+        }
+    };
+    onValue(ref(db, `${Config.dbRootPath}/history`), snapshot => {
+        historyData = snapshot.val() || {};
+        historyLoaded = true;
+        applyHistory();
+    });
+    onValue(ref(db, `${Config.dbRootPath}/settings/measurement_unit`), snapshot => {
+        unitLock = snapshot.val();
+        unitLockLoaded = true;
+        applyHistory();
     });
 
     onValue(ref(db, `${Config.dbRootPath}/status`), (snapshot) => {
         const data = snapshot.val();
         cachedStatusData = data;
+        uiManager.captureBlockedByLastStatus = !!data && ['active','connecting','gps_lost','conc_lost','all_lost','switching'].includes(data.state);
+        uiManager.updateScreenshotAvailability();
+        uiManager.setWarning(uiManager.els.backupWarning, data && data.backup_warning);
         if (isSwitching()) {
             if (data && data.state === 'stopped') {
                 // 代表後端已經初始化完畢，正式切換完成！此時才移除旗標並解除鎖定
@@ -2807,13 +3040,15 @@ async function main() {
 
     onValue(ref(db, `${Config.dbRootPath}/latest`), (snapshot) => {
         const data = snapshot.val();
+        if (!data) { lastGpsData=null; return; }
         if (data) {
             lastGpsData = data;
             if (data.lat != null && data.lon != null) {
                 lastValidPosition = { lat: data.lat, lon: data.lon };
             }
-            mapManager.updateCurrentPosition(data.lat, data.lon, document.getElementById('autoCenter').checked);
-            if (backendState !== 'offline' && backendState !== 'stopped') {
+            if (!isHeartbeatLost && uiManager.currentMode === 'recording' && uiManager.isLiveMode && uiManager.isFreshMeasurement(data)) {
+                if (!['gps_lost','all_lost'].includes(uiManager.liveSensorState)) mapManager.updateCurrentPosition(data.lat,data.lon,document.getElementById('autoCenter').checked);
+                uiManager.lastMeasurementReceived = Date.now();
                 uiManager.updateRealtimeData(data);
                 // 🔥 在 Live 模式下更新最新風標
                 uiManager.updateWindCompass(data);
@@ -2821,7 +3056,7 @@ async function main() {
         }
     });
 
-    onChildAdded(ref(db, `${Config.dbRootPath}/history`), (snapshot) => { if (snapshot.val()) mapManager.addHistoryPoint(snapshot.val(), uiManager.getColor.bind(uiManager)); });
+
     
     onChildAdded(ref(db, `${Config.dbRootPath}/events`), (snapshot) => { 
         if (snapshot.val()) {

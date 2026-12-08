@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import re
+import math
 import serial
 
 from datetime import datetime
@@ -39,14 +40,23 @@ class PIDReader:
     def stop(self):
         self.running.clear()
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=7.0)
 
     def _producer(self):
         """背景執行緒：持續讀取 PID 數據並放入 Queue"""
         first_failure_time = None
         empty_reads = 0
         timed_out = False
+        last_valid = time.monotonic()
+        transport_lost = False
         while self.running.is_set():
+            if time.monotonic() - last_valid >= self.timeout_limit:
+                logger.error("濃度儀器逾時：持續未收到有效量測")
+                if not transport_lost and self.conc_queue is not None:
+                    self.conc_queue.put({'_connection_state': 'invalid_timeout'})
+                timed_out = True
+                self.running.clear()
+                break
             try:
                 # 1. 嘗試連線 (如果尚未連線)
                 with self.lock:
@@ -54,9 +64,9 @@ class PIDReader:
 
                 if not is_open:
                     logger.info(f"📡 嘗試連線至 PID: {self.serial_port}")
-                    connect_start_time = time.time()
+                    connect_start_time = time.monotonic()
                     while True:
-                        if not self.running.is_set(): return
+                        if not self.running.is_set(): break
                         
                         try:
                             # 嘗試開啟連線
@@ -64,18 +74,21 @@ class PIDReader:
                                 self.serial = serial.Serial(
                                     port=self.serial_port,
                                     baudrate=self.baud_rate,
-                                    timeout=2.0 # 這裡的 timeout 是指連上後的讀取逾時
+                                    timeout=2.0, # 這裡的 timeout 是指連上後的讀取逾時
+                                    write_timeout=2.0
                                 )
                             # 如果成功執行到這行，代表連線成功，跳出迴圈
                             break 
                         except serial.SerialException:
                             # 如果開啟失敗 (例如找不到 COM Port)
                             # 檢查是否已經嘗試超過 5 秒
-                            if time.time() - connect_start_time > 5.0:
+                            if time.monotonic() - connect_start_time > 5.0:
                                 raise # 超過時間，將錯誤往外拋，讓外層 catch 處理
                             
                             # 還沒超過時間，休息 1 秒後重試
                             time.sleep(1)
+                    if not self.running.is_set():
+                        break
                     logger.info(f"✅ PID 連線成功！ {self.serial_port}")
                     # 連線成功；失敗計時器改在「收到有效數據」時才重置（避免能開 COM 但儀器不回應時無限重連）
                     empty_reads = 0
@@ -87,29 +100,38 @@ class PIDReader:
                 # 3. 讀取回應 (pyserial 的 readline 逾時只會回傳空位元組，不會拋例外)
                 with self.lock:
                     raw_data = self.serial.readline()
+                    received_at = time.monotonic()  # 讀取回應後立即記錄相對接收時間
                 if not raw_data:
                     empty_reads += 1
                     if empty_reads >= 5:
                         raise ConnectionError("PID 儀器連續 5 次無回應")
                     continue
                 empty_reads = 0
+                if transport_lost and self.conc_queue is not None:
+                    self.conc_queue.put({"_connection_state":"connected"})
+                    transport_lost = False
 
                 # 4. 解析數據
                 try:
                     decoded_str = raw_data.decode('ascii', errors='ignore').strip()
                     # 抓取浮點數或整數
-                    match = re.search(r"[-+]?\d*\.\d+|\d+", decoded_str)
+                    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*ppb)?", decoded_str, re.IGNORECASE)
                     
                     if match:
-                        val = float(match.group())
+                        val = float(match.group(1))
+                        if not math.isfinite(val):
+                            raise ValueError("non-finite concentration")
                         conc_packet = {
                             "timestamp": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
                             "conc": val,
-                            "conc_unit": self.unit
+                            "conc_unit": self.unit,
+                            "_rx_monotonic": received_at  # 僅供後端時間配對
                         }
                         if self.conc_queue:
                             self.conc_queue.put(conc_packet)
                         first_failure_time = None
+                        last_valid = received_at
+                        transport_lost = False
                     else:
                         if decoded_str:
                             logger.warning(f"⚠️ PID 回傳無法解析: {decoded_str}")
@@ -120,12 +142,15 @@ class PIDReader:
                 time.sleep(0.1)
 
             except (serial.SerialException, ConnectionError) as e:
+                if self.running.is_set() and self.conc_queue is not None:
+                    self.conc_queue.put({"_connection_state": "lost"})
+                    transport_lost = True
                 logger.error(f"❌ PID 連線失敗: {e}")
                 self._cleanup() 
 
                 if not self.running.is_set(): break
 
-                current_time = time.time()
+                current_time = time.monotonic()
                 # 如果是連續失敗的第一筆，紀錄開始時間
                 if first_failure_time is None:
                     first_failure_time = current_time

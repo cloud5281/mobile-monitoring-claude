@@ -47,7 +47,7 @@ class WindReader:
             num = float(value)
         except (TypeError, ValueError):
             return None
-        return num if num >= min_value else None
+        return num if math.isfinite(num) and num >= min_value else None
 
     def _redact(self, err):
         """例外訊息常會帶完整網址（含 API key），寫入日誌前先遮蔽"""
@@ -58,18 +58,18 @@ class WindReader:
         return text
 
     def _is_obs_fresh(self, obs_time):
-        """觀測時間是否在 max_obs_age_sec 內；格式無法解析時不做過期判斷（只警告一次）"""
+        """觀測時間是否在 max_obs_age_sec 內；格式無法解析時不採用"""
         if not obs_time:
             return False
         try:
             obs_dt = datetime.fromisoformat(obs_time)
-        except ValueError:
+        except (TypeError, ValueError):
             if not self._warned_obs_format:
-                logger.warning(f"⚠️ 無法解析氣象站觀測時間格式 ({obs_time})，略過過期判斷")
+                logger.warning(f"⚠️ 無法解析氣象站觀測時間格式 ({obs_time})，略過該資料")
                 self._warned_obs_format = True
-            return True
+            return False
         age = (datetime.now().astimezone() - obs_dt.astimezone()).total_seconds()
-        return age <= self.max_obs_age_sec
+        return 0 <= age <= self.max_obs_age_sec
 
     def _fetch_cwa_data(self):
         """負責戳 API 並解析全台測站資料"""
@@ -98,7 +98,7 @@ class WindReader:
                             lon = float(coord.get('StationLongitude'))
                             break
                     
-                    if lat is None or lon is None:
+                    if lat is None or lon is None or not (-90 <= lat <= 90 and -180 <= lon <= 180):
                         continue
                     
                     # 2. 解析觀測時間
@@ -111,6 +111,8 @@ class WindReader:
                     wind_dir = self._valid_number(we.get('WindDirection'))
                     temperature = self._valid_number(we.get('AirTemperature'), min_value=-90.0)
                     humidity = self._valid_number(we.get('RelativeHumidity'))
+                    if wind_dir is not None and wind_dir > 360: wind_dir = None
+                    if humidity is not None and humidity > 100: humidity = None
                     
                     # 四項全缺 -> 沒有可用資料
                     if all(v is None for v in (wind_speed, wind_dir, temperature, humidity)):
@@ -167,6 +169,7 @@ class WindReader:
         """
         # 如果 GPS 無效，直接回傳空資料
         if self.latest_loc[0] is None or self.latest_loc[1] is None or not self.station_data:
+            self._clear_wind()
             return 
         
         min_distance = float('inf')
@@ -174,6 +177,8 @@ class WindReader:
         
         with self.lock:
             for st in self.station_data:
+                if not self._is_obs_fresh(st.get("觀測時間")):
+                    continue
                 dist = self._haversine(self.latest_loc[0], self.latest_loc[1], st['lat'], st['lon'])
                 if dist < min_distance:
                     min_distance = dist
@@ -194,6 +199,14 @@ class WindReader:
 
             if self.wind_queue:
                 self.wind_queue.put(self.current_wind.copy())
+
+        else:
+            self._clear_wind()
+
+    def _clear_wind(self):
+        self.current_wind = {"測站名稱": "", "觀測時間": "", "風速": None, "風向": None, "溫度": None, "濕度": None}
+        if self.wind_queue is not None:
+            self.wind_queue.put(self.current_wind.copy())
 
     def _producer(self):
         """背景執行緒：定期向氣象署 API 更新資料"""

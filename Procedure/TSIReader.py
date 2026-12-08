@@ -2,6 +2,7 @@ import logging
 import threading
 import time
 import re
+import math
 import socket
 
 from datetime import datetime
@@ -9,6 +10,10 @@ from datetime import datetime
 logger = logging.getLogger(__name__)
 
 # DusttrakII 8530
+class IncompleteResponse(ValueError):
+    """A reply arrived but did not contain a full record."""
+
+
 class TSIReader:
     def __init__(self):
         self.ip = None
@@ -38,8 +43,14 @@ class TSIReader:
 
     def stop(self):
         self.running.clear()
+        sock = self.socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, AttributeError):
+                pass
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=7.0)
         logger.info("🛑 TSIReader 執行緒已停止")
 
     RESPONSE_TERMINATORS = (b'\r', b'\n')
@@ -49,8 +60,11 @@ class TSIReader:
     def _drain_input(self):
         """清掉上一輪殘留在接收緩衝區的資料，避免把舊回應當成這一輪的回應（回應錯位）"""
         self.socket.setblocking(False)
+        deadline = time.monotonic() + 2.0
         try:
             while True:
+                if time.monotonic() >= deadline or not self.running.is_set():
+                    raise ConnectionError("TSI input does not become idle")
                 try:
                     stale = self.socket.recv(1024)
                 except (BlockingIOError, socket.timeout):
@@ -64,29 +78,43 @@ class TSIReader:
     def _read_response(self):
         """讀到結尾符 (\r 或 \n) 才算一筆完整回應；TCP 是串流，不能假設一次 recv 就是一整筆。
         回傳 b'' 代表對方已關閉連線。
-        若逾時但已收到部分資料，視為儀器沒送結尾符，直接用現有資料解析（只警告一次）。"""
+        若逾時但沒有結尾符，拒絕不完整回應。"""
         buf = b''
+        deadline = time.monotonic() + 2.0
         while True:
+            if time.monotonic() >= deadline:
+                raise IncompleteResponse('TSI incomplete response') if buf else socket.timeout('TSI no response')
             try:
                 chunk = self.socket.recv(1024)
             except socket.timeout:
                 if buf:
                     if not self._warned_no_terminator:
-                        logger.warning("⚠️ TSI 回應未偵測到結尾符，改以逾時前收到的資料解析")
+                        logger.warning("⚠️ TSI 回應未偵測到結尾符，略過不完整回應")
                         self._warned_no_terminator = True
-                    return buf
+                    raise IncompleteResponse("TSI incomplete response")
                 raise
             if not chunk:
                 return b''
             buf += chunk
-            if any(term in buf for term in self.RESPONSE_TERMINATORS) or len(buf) >= self.MAX_RESPONSE_BYTES:
+            if any(term in buf for term in self.RESPONSE_TERMINATORS):
                 return buf
+            if len(buf) >= self.MAX_RESPONSE_BYTES:
+                raise IncompleteResponse("TSI response exceeds limit without terminator")
     def _producer(self):
         """背景執行緒：持續讀取 TSI 數據並放入 Queue"""
         first_failure_time = None
         empty_reads = 0
         timed_out = False
+        last_valid = time.monotonic()
+        transport_lost = False
         while self.running.is_set():
+            if time.monotonic() - last_valid >= self.timeout_limit:
+                logger.error("濃度儀器逾時：持續未收到有效量測")
+                if not transport_lost and self.conc_queue is not None:
+                    self.conc_queue.put({'_connection_state': 'invalid_timeout'})
+                timed_out = True
+                self.running.clear()
+                break
             try:
                 # 1. 嘗試連線 (如果尚未連線)
                 with self.lock:
@@ -94,9 +122,9 @@ class TSIReader:
 
                 if not is_open:
                     logger.info(f"📡 嘗試連線至 TSI: {self.ip}::{self.port}")
-                    connect_start_time = time.time()
+                    connect_start_time = time.monotonic()
                     while True:
-                        if not self.running.is_set(): return
+                        if not self.running.is_set(): break
                         
                         try:
                             # 建立 TCP Socket 連線
@@ -106,11 +134,14 @@ class TSIReader:
                                 self.socket.connect((self.ip, self.port))
                             break       # 如果成功執行到這行，代表連線成功，跳出迴圈
                         except (socket.timeout, socket.error, ConnectionRefusedError):
+                            self._cleanup()
                             # 如果連線失敗，檢查是否已經嘗試超過 5 秒
-                            if time.time() - connect_start_time > 5.0:
+                            if time.monotonic() - connect_start_time > 5.0:
                                 raise # 超過時間，將錯誤往外拋
                             time.sleep(1)       # 還沒超過時間，休息 1 秒後重試
                             
+                    if not self.running.is_set():
+                        break
                     logger.info(f"✅ TSI 連線成功！ {self.ip}::{self.port}")
                     empty_reads = 0   # 失敗計時器改在「收到有效數據」時才重置
 
@@ -122,8 +153,17 @@ class TSIReader:
                             self._drain_input()
                             self.socket.sendall(b'RMMEAS\r')
                             raw_data = self._read_response()
+                            received_at = time.monotonic()  # 讀取回應後立即記錄相對接收時間
                         else:
                             raw_data = None
+                except IncompleteResponse as e:
+                    logger.warning('TSI 回應不完整，略過：%s', e)
+                    empty_reads = 0
+                    if transport_lost and self.conc_queue is not None:
+                        self.conc_queue.put({'_connection_state':'connected'})
+                        transport_lost = False
+                    time.sleep(0.1)
+                    continue
                 except socket.timeout:
                     # 逾時代表儀器沒回應；連續 5 次(約 10 秒)視為斷線，進入重連/逾時流程
                     empty_reads += 1
@@ -135,6 +175,9 @@ class TSIReader:
                     # 收到空資料通常代表儀器端主動斷開了連線
                     raise ConnectionError("TSI 儀器斷開連線")
                 empty_reads = 0
+                if transport_lost and self.conc_queue is not None:
+                    self.conc_queue.put({"_connection_state":"connected"})
+                    transport_lost = False
 
                 # 4. 解析數據
                 try:
@@ -147,18 +190,23 @@ class TSIReader:
                     
                     if len(parts) > 1 and parts[1]:
                         # 擷取字串中的浮點數
-                        match = re.search(r"[-+]?\d*\.\d+|\d+", parts[1])
+                        match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(?:\s*mg/m(?:³|3|\^3))?", parts[1].strip(), re.IGNORECASE)
                         
                         if match:
-                            val = float(match.group())
+                            val = float(match.group(1))
+                            if not math.isfinite(val):
+                                raise ValueError("non-finite concentration")
                             conc_packet = {
                                 "timestamp": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S"),
                                 "conc": val,
-                                "conc_unit": self.unit
+                                "conc_unit": self.unit,
+                                "_rx_monotonic": received_at  # 僅供後端時間配對
                             }
                             if self.conc_queue:
                                 self.conc_queue.put(conc_packet)
                             first_failure_time = None
+                            last_valid = received_at
+                            transport_lost = False
                         else:
                             logger.warning(f"⚠️ TSI 數值格式異常: {parts[1]}")
                     else:
@@ -171,12 +219,15 @@ class TSIReader:
                 time.sleep(1.0)
 
             except (socket.error, ConnectionError) as e:
+                if self.running.is_set() and self.conc_queue is not None:
+                    self.conc_queue.put({"_connection_state": "lost"})
+                    transport_lost = True
                 logger.error(f"❌ TSI 連線失敗或中斷: {e}")
                 self._cleanup() # 這裡需要實作一個關閉 socket 並設為 None 的方法
 
                 if not self.running.is_set(): break
 
-                current_time = time.time()
+                current_time = time.monotonic()
                 # 如果是連續失敗的第一筆，紀錄開始時間
                 if first_failure_time is None:
                     first_failure_time = current_time

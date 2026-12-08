@@ -4,6 +4,7 @@ os.environ["OPENCV_LOG_LEVEL"] = "FATAL"
 
 import cv2
 import time
+import math
 import threading
 import numpy as np
 import ctypes
@@ -36,6 +37,7 @@ class CameraReader:
         self.last_photo_time = 0.0
         self.camera_queue = None
         self.thread = None
+        self.sample_max_age = 5.0
         
         # 視窗參數設定
         self.window_name = "Camera"
@@ -50,6 +52,31 @@ class CameraReader:
             t.join(timeout=3.0)
 
     def _capture_loop(self):
+        try:
+            self._capture_frames()
+        except Exception:
+            logger.exception("相機執行緒異常")
+        finally:
+            self.running = False
+            self.is_connected = False
+            if self.cap is not None:
+                try:
+                    self.cap.release()
+                except Exception:
+                    logger.exception("相機釋放失敗")
+                self.cap = None
+            try:
+                cv2.destroyWindow(self.window_name)
+                cv2.waitKey(1)
+            except Exception:
+                pass
+
+    def _sample_is_fresh(self, rx, value):
+        return (isinstance(rx, (float, int)) and isinstance(value, (float, int))
+                and math.isfinite(rx) and math.isfinite(value)
+                and 0 <= time.monotonic() - rx <= self.sample_max_age)
+
+    def _capture_frames(self):
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
         cv2.setWindowProperty(self.window_name, cv2.WND_PROP_TOPMOST, 1)
         cv2.resizeWindow(self.window_name, self.width, self.height)
@@ -89,7 +116,8 @@ class CameraReader:
 
         cv2.moveWindow(self.window_name, 0, y_pos)
 
-        current_conc = 0.0
+        current_conc = None
+        last_sample_rx = None
 
         _com_init()   # 此執行緒要用 FilterGraph，必須先初始化 COM
         graph = FilterGraph()
@@ -156,12 +184,17 @@ class CameraReader:
             if self.camera_queue is not None:
                 try:
                     while not self.camera_queue.empty():
-                        current_conc = self.camera_queue.get_nowait()
+                        sample = self.camera_queue.get_nowait()
+                        if sample is None:
+                            current_conc, last_sample_rx = None, None
+                        else:
+                            last_sample_rx, current_conc = sample
                 except Empty:
                     pass
 
-                if self.threshold is not None and current_conc >= self.threshold and self.is_connected:
-                    now = time.time()
+                if (self.threshold is not None and self._sample_is_fresh(last_sample_rx, current_conc)
+                        and current_conc >= self.threshold and self.is_connected):
+                    now = time.monotonic()
                     if (now - self.last_photo_time) > self.cooldown:
                         timestamp_str = time.strftime("%Y%m%d_%H%M%S")
                         filename = os.path.join(self.save_dir, f"alert_{timestamp_str}.jpg")
@@ -175,11 +208,10 @@ class CameraReader:
             cv2.imshow(self.window_name, frame)
             cv2.waitKey(30)
 
-        if self.cap is not None:
-            self.cap.release()
-        cv2.destroyAllWindows()
 
     def run(self):
+        if self.thread is not None and self.thread.is_alive():
+            raise RuntimeError("前次相機執行緒尚未停止")
         self.running = True
         if not os.path.exists(self.save_dir):
             os.makedirs(self.save_dir, exist_ok=True)

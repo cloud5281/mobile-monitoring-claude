@@ -3,6 +3,7 @@ import logging
 import pynmea2
 import threading
 import time
+import math
 
 from datetime import datetime, timezone
 
@@ -50,7 +51,7 @@ class GPSReader:
         self.running = threading.Event()
         self.thread = None
         self.lock = threading.Lock()  
-        self._last_rx = time.time()   # 最後一次收到任何 NMEA 資料的時間（跨重連累計）
+        self._last_rx = time.monotonic()   # 最後一次收到有效定位資料的時間（跨重連累計）
 
     def _cleanup(self):
         """明確釋放所有連線資源"""
@@ -76,12 +77,18 @@ class GPSReader:
     
     def stop(self):
         self.running.clear()
+        sock = self.socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except (OSError, AttributeError):
+                pass
         if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=7.0)
 
     def _rx_timed_out(self):
         """已連續 timeout_limit 秒沒有收到任何資料（包含連線失敗、連上卻沒資料）"""
-        return time.time() - self._last_rx >= self.timeout_limit
+        return time.monotonic() - self._last_rx >= self.timeout_limit
 
     def _producer(self):
         """
@@ -91,7 +98,7 @@ class GPSReader:
         持續讀取資料塞入 Queue
         """
         timed_out = False
-        self._last_rx = time.time()
+        self._last_rx = time.monotonic()
 
         while self.running.is_set():
             try:
@@ -107,12 +114,15 @@ class GPSReader:
 
                 for line in self.file_obj:
                     if not self.running.is_set(): break
-                    self._last_rx = time.time()
                     self._parse_and_push(line.strip())
+                    if self._rx_timed_out():
+                        timed_out = True
+                        self.running.clear()
+                        break
                 self._cleanup()
                 if self.running.is_set():
                     if self._rx_timed_out():
-                        logger.error(f"❌ GPS 已超過 {self.timeout_limit} 秒沒有收到資料，停止嘗試。")
+                        logger.error(f"❌ GPS 已超過 {self.timeout_limit} 秒沒有收到有效定位資料，停止嘗試。")
                         timed_out = True
                         self.running.clear()
                         break
@@ -123,7 +133,7 @@ class GPSReader:
             except (socket.timeout, socket.error, ConnectionRefusedError):
                 if not self.running.is_set(): break
                 if self._rx_timed_out():
-                    logger.error(f"❌ GPS 已超過 {self.timeout_limit} 秒沒有收到資料，停止嘗試。")
+                    logger.error(f"❌ GPS 已超過 {self.timeout_limit} 秒沒有收到有效定位資料，停止嘗試。")
                     timed_out = True
                     self.running.clear() # 關閉主迴圈標記
                     break
@@ -140,6 +150,8 @@ class GPSReader:
     def _parse_and_push(self, line):
         """解析 NMEA，每個「定位時間（秒）」只放一筆進 Queue。
         時間戳取自 GPS 本身的定位時間，不受 Wi-Fi 延遲或突發傳輸影響。"""
+        # 相對接收時間只供後端配對，不取代 GPS 的 UTC 定位時間。
+        received_at = time.monotonic()
         if not line.startswith('$'):
             return
         
@@ -149,7 +161,9 @@ class GPSReader:
             with self.lock:
                 if isinstance(msg, pynmea2.types.talker.RMC):
                     fix_time = _fix_time_str(msg)
-                    if msg.status == 'A' and msg.latitude and msg.longitude:
+                    if (msg.status == 'A' and getattr(msg, 'lat', str(msg.latitude)) and getattr(msg, 'lon', str(msg.longitude))
+                            and math.isfinite(msg.latitude) and math.isfinite(msg.longitude)
+                            and -90 <= msg.latitude <= 90 and -180 <= msg.longitude <= 180):
                         self.latest_data.update({
                             "timestamp": fix_time,
                             "lat": msg.latitude, 
@@ -169,10 +183,12 @@ class GPSReader:
             # 檢查秒數是否改變，決定是否塞入 Queue
             curr_t = self.latest_data["timestamp"]
             if self.latest_data["status"] == "A" and \
-               curr_t != self.last_yield_time and \
-               self.latest_data["lat"] != 0:
+               curr_t != self.last_yield_time:
+                self._last_rx = received_at
                 self.last_yield_time = curr_t
-                self.gps_queue.put(self.latest_data.copy())
+                packet = self.latest_data.copy()
+                packet["_rx_monotonic"] = received_at
+                self.gps_queue.put(packet)
 
         except pynmea2.ParseError as e:
             logger.warning(f"GPS NMEA 解析失敗: {e} | 原始資料: {line}")
