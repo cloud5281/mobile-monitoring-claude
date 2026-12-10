@@ -411,7 +411,18 @@ class MapManager {
             "顯示濃度點位 (軌跡)": this.historyLayer
         };
 
-        L.control.layers(baseMaps, overlayMaps, { position: 'bottomleft' }).addTo(this.map);
+        const layerControl = L.control.layers(baseMaps, overlayMaps, { position: 'bottomleft' }).addTo(this.map);
+        // 保留原本的滑桿 ID 與 UIManager 事件；放在圖層清單末端，不加入 Leaflet 的圖層勾選清單。
+        const radiusTemplate = document.getElementById('layer-radius-template');
+        const layersList = layerControl.getContainer().querySelector('.leaflet-control-layers-list');
+        if (radiusTemplate && layersList) {
+            layersList.appendChild(radiusTemplate.content.cloneNode(true));
+            const radiusControl = layersList.querySelector('.layer-radius-control');
+            L.DomEvent.disableClickPropagation(radiusControl);
+            L.DomEvent.disableScrollPropagation(radiusControl);
+            // 方向鍵用於調整滑桿，避免同時移動地圖。
+            radiusControl.addEventListener('keydown', e => e.stopPropagation());
+        }
 
         this.onScreenshotClick = null;   // 由 UIManager 設定（按下截圖按鈕時呼叫）
         this.screenshotBtn = null;

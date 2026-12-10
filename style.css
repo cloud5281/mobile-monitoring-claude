@@ -425,3 +425,47 @@ input[type=number]:not(#set-time-delay)::-webkit-inner-spin-button {
         color: #ffffff !important;
     }
 }
+
+/* 圖層選單內的地圖點位大小控制 */
+.layer-radius-control {
+    border-top: 1px solid #ddd;
+    margin-top: 7px;
+    padding: 7px 0 3px;
+    min-width: 155px;
+    font-family: "Microsoft JhengHei", sans-serif;
+    color: #333;
+}
+.layer-radius-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+}
+.layer-radius-heading #radius-value {
+    color: #007bff;
+    font-family: monospace;
+}
+.layer-radius-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    color: #777;
+    font-size: 12px;
+}
+.layer-radius-row #radius-slider {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    margin: 0;
+    height: 24px;
+    cursor: pointer;
+}
+
+/* 窄螢幕觸控裝置：展開圖層選單時避開底部開始/停止列，暫時讓出風標面板位置。 */
+@media (max-width: 768px) and (hover: none) {
+    #map .leaflet-bottom .leaflet-control-layers-expanded { margin-bottom: 80px; }
+    body:has(#map .leaflet-control-layers-expanded) #wind-compass-panel { visibility: hidden; transition: none; }
+}

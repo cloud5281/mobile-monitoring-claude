@@ -90,17 +90,6 @@
                 </div>
             </div>
 
-            <div class="threshold-section">
-                <div class="section-header">
-                    <span>地圖點位大小</span>
-                    <span id="radius-value" style="font-weight:bold; color:#007bff; font-family: monospace;">3</span>
-                </div>
-                <div style="display: flex; align-items: center; gap: 8px; padding-bottom: 4px;">
-                    <span style="font-size: 12px; color: #999;">1</span>
-                    <input type="range" id="radius-slider" min="1" max="10" value="3" step="1" style="flex: 1; cursor: pointer; height: 4px;">
-                    <span style="font-size: 12px; color: #999;">10</span>
-                </div>
-            </div>
 
         </div>
     </div>
@@ -218,6 +207,21 @@
         <button id="btn-start" class="ctrl-btn btn-primary-large hidden">開始</button>
         <button id="btn-download" class="ctrl-btn btn-secondary">下載</button>
     </div>
+
+    <!-- 點位大小滑桿由 MapManager 加入 Leaflet 圖層選單 -->
+    <template id="layer-radius-template">
+        <div class="layer-radius-control">
+            <div class="layer-radius-heading">
+                <label for="radius-slider">地圖點位大小</label>
+                <span id="radius-value">3</span>
+            </div>
+            <div class="layer-radius-row">
+                <span>1</span>
+                <input type="range" id="radius-slider" min="1" max="10" value="3" step="1">
+                <span>10</span>
+            </div>
+        </div>
+    </template>
 
     <div id="map"></div>
 
